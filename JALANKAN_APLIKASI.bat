@@ -10,20 +10,29 @@ echo        SIGNDESK - PENERJEMAH ALFABET BISINDO (MODE LOKET)
 echo ============================================================
 echo.
 
-where python >nul 2>nul
-if %ERRORLEVEL% EQU 0 (
-    set PY_CMD=python
+:: Prioritaskan Virtual Environment (.venv / venv) jika ada di folder
+if exist "%~dp0.venv\Scripts\python.exe" (
+    set "PY_CMD=%~dp0.venv\Scripts\python.exe"
+    echo [INFO] Menggunakan Virtual Environment: .venv
+) else if exist "%~dp0venv\Scripts\python.exe" (
+    set "PY_CMD=%~dp0venv\Scripts\python.exe"
+    echo [INFO] Menggunakan Virtual Environment: venv
 ) else (
-    where py >nul 2>nul
+    where python >nul 2>nul
     if %ERRORLEVEL% EQU 0 (
-        set PY_CMD=py
+        set PY_CMD=python
     ) else (
-        echo [ERROR] Python tidak terdeteksi di komputer ini.
-        echo Silakan pasang Python dari https://www.python.org/ (versi 3.10 atau 3.11 disarankan)
-        echo dan pastikan centang opsi "Add Python to PATH" saat instalasi.
-        echo.
-        pause
-        exit /b 1
+        where py >nul 2>nul
+        if %ERRORLEVEL% EQU 0 (
+            set PY_CMD=py
+        ) else (
+            echo [ERROR] Python tidak terdeteksi di komputer ini.
+            echo Silakan pasang Python dari https://www.python.org/ (versi 3.10 atau 3.11 disarankan)
+            echo dan pastikan centang opsi "Add Python to PATH" saat instalasi.
+            echo.
+            pause
+            exit /b 1
+        )
     )
 )
 
@@ -35,7 +44,7 @@ echo Tekan [Ctrl + C] di jendela ini jika ingin menutup aplikasi.
 echo ============================================================
 echo.
 
-%PY_CMD% -u run_app.py
+"%PY_CMD%" -u run_app.py
 
 if %ERRORLEVEL% NEQ 0 (
     echo.

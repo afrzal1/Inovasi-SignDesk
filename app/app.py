@@ -61,9 +61,10 @@ class StatusLoketBersama:
         self.detektor = None
 
     def ambil_detektor(self):
-        if self.detektor is None:
-            self.detektor = features.buat_detektor(gambar_statis=False)
-        return self.detektor
+        with self.kunci:
+            if self.detektor is None:
+                self.detektor = features.buat_detektor(gambar_statis=False)
+            return self.detektor
 
     def perbarui_dari_frame(self, huruf_mentah, keyakinan, ada_tangan):
         with self.kunci:
@@ -110,7 +111,13 @@ class StatusLoketBersama:
 def muat_status_bersama():
     """Buat objek StatusLoketBersama satu kali agar bertahan lintas rerun Streamlit."""
     text_to_sign.siapkan_aset_alfabet()
-    return StatusLoketBersama()
+    status = StatusLoketBersama()
+    # Siapkan detektor MediaPipe di awal agar frame pertama webcam tidak tersendat/freeze
+    try:
+        status.ambil_detektor()
+    except Exception:
+        pass
+    return status
 
 
 @st.cache_resource
@@ -197,16 +204,25 @@ def tampilkan_panel_teks_pengunjung(status_bersama):
     teks_sekarang = info["teks"]
     st.info(teks_sekarang if teks_sekarang else "(Belum ada huruf yang masuk — tahan isyarat ~1 detik di depan kamera)")
 
+    def _rerun_panel():
+        if hasattr(st, "fragment"):
+            try:
+                st.rerun(scope="fragment")
+                return
+            except Exception:
+                pass
+        st.rerun()
+
     t1, t2, t3, t4 = st.columns(4)
     if t1.button("Spasi", use_container_width=True):
         status_bersama.tambah_spasi()
-        st.rerun()
+        _rerun_panel()
     if t2.button("Hapus", use_container_width=True):
         status_bersama.hapus_terakhir()
-        st.rerun()
+        _rerun_panel()
     if t3.button("Reset", use_container_width=True):
         status_bersama.reset()
-        st.rerun()
+        _rerun_panel()
     if t4.button("Salin", use_container_width=True):
         st.session_state["tampilkan_salin"] = True
 
@@ -309,21 +325,55 @@ def main():
 
             def callback_frame(frame: av.VideoFrame) -> av.VideoFrame:
                 img = frame.to_ndarray(format="bgr24")
+                if not img.flags.writeable:
+                    img = img.copy()
+
+                # Batasi lebar frame maksimal agar pemrosesan real-time ringan dan tidak freeze
+                tinggi, lebar = img.shape[:2]
+                if lebar > config.LEBAR_KAMERA:
+                    skala = config.LEBAR_KAMERA / float(lebar)
+                    img = cv2.resize(
+                        img,
+                        (config.LEBAR_KAMERA, int(round(tinggi * skala))),
+                        interpolation=cv2.INTER_AREA,
+                    )
+
                 img = features.siapkan_frame_untuk_deteksi(img)
-                detektor = status_bersama.ambil_detektor()
-                vektor, landmark = features.ekstrak_fitur_dan_landmark(img, detektor)
-                huruf_mentah, keyakinan = prediksi_huruf(model, vektor)
-                info = status_bersama.perbarui_dari_frame(
-                    huruf_mentah, keyakinan, ada_tangan=(vektor is not None)
-                )
-                img = gambar_overlay_video(img, landmark, info)
+                try:
+                    detektor = status_bersama.ambil_detektor()
+                    vektor, landmark = features.ekstrak_fitur_dan_landmark(img, detektor)
+                    huruf_mentah, keyakinan = prediksi_huruf(model, vektor)
+                    info = status_bersama.perbarui_dari_frame(
+                        huruf_mentah, keyakinan, ada_tangan=(vektor is not None)
+                    )
+                    img = gambar_overlay_video(img, landmark, info)
+                except Exception as exc:
+                    if config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN:
+                        img = cv2.flip(img, 1)
+                    cv2.putText(
+                        img,
+                        f"Deteksi terganggu: {str(exc)[:48]}",
+                        (14, 34),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (0, 120, 255),
+                        2,
+                    )
                 return av.VideoFrame.from_ndarray(img, format="bgr24")
 
             webrtc_streamer(
                 key="signdesk-webcam",
                 mode=WebRtcMode.SENDRECV,
                 video_frame_callback=callback_frame,
-                media_stream_constraints={"video": True, "audio": False},
+                media_stream_constraints={
+                    "video": {
+                        "width": {"ideal": config.LEBAR_KAMERA},
+                        "height": {"ideal": config.TINGGI_KAMERA},
+                        "frameRate": {"ideal": 24, "max": 30},
+                    },
+                    "audio": False,
+                },
+                video_html_attrs={"autoPlay": True, "controls": False, "muted": True},
                 async_processing=True,
             )
 

@@ -13,6 +13,9 @@ Alur:
 """
 
 import sys
+import threading
+import time
+import urllib.request
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
@@ -132,11 +135,117 @@ def cerminkan_fitur(matriks_fitur):
 
 
 # ----------------------------------------------------------------------
-# Bagian 2: MediaPipe
+# Bagian 2: MediaPipe (mendukung mp.solutions dan MediaPipe Tasks 1.x)
 # ----------------------------------------------------------------------
 
+MODEL_TASK_PATH = config.MODELS_DIR / "hand_landmarker.task"
+MODEL_TASK_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+)
+_KUNCI_UNDUH_TASK = threading.Lock()
+
+
+def pastikan_model_hand_landmarker():
+    """Pastikan file model hand_landmarker.task tersedia di models/ (unduh jika belum ada)."""
+    if MODEL_TASK_PATH.exists() and MODEL_TASK_PATH.stat().st_size > 0:
+        return MODEL_TASK_PATH
+    with _KUNCI_UNDUH_TASK:
+        if MODEL_TASK_PATH.exists() and MODEL_TASK_PATH.stat().st_size > 0:
+            return MODEL_TASK_PATH
+        config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_path = MODEL_TASK_PATH.with_suffix(".task.tmp")
+        try:
+            urllib.request.urlretrieve(MODEL_TASK_URL, str(tmp_path))
+            tmp_path.replace(MODEL_TASK_PATH)
+        except Exception as error:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Gagal mengunduh model MediaPipe hand_landmarker.task ke {MODEL_TASK_PATH}: {error}"
+            ) from error
+    return MODEL_TASK_PATH
+
+
+class _DetektorHandLandmarker:
+    """Pembungkus thread-safe untuk MediaPipe Tasks HandLandmarker (MediaPipe >= 0.10.30 / 1.x)."""
+
+    def __init__(self, gambar_statis=False):
+        import mediapipe as mp
+        from mediapipe.tasks import python as mp_python
+        from mediapipe.tasks.python import vision as mp_vision
+
+        model_path = pastikan_model_hand_landmarker()
+        mode = mp_vision.RunningMode.IMAGE if gambar_statis else mp_vision.RunningMode.VIDEO
+        opsi = mp_vision.HandLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_buffer=model_path.read_bytes()),
+            running_mode=mode,
+            num_hands=config.MAKS_TANGAN,
+            min_hand_detection_confidence=config.MIN_KEYAKINAN_DETEKSI,
+            min_hand_presence_confidence=config.MIN_KEYAKINAN_DETEKSI,
+            min_tracking_confidence=config.MIN_KEYAKINAN_TRACKING,
+        )
+        self._mp = mp
+        self._gambar_statis = gambar_statis
+        self._landmarker = mp_vision.HandLandmarker.create_from_options(opsi)
+        self._kunci = threading.Lock()
+        self._last_ts_ms = 0
+
+    def deteksi_rgb(self, gambar_rgb):
+        gambar_rgb = np.ascontiguousarray(gambar_rgb, dtype=np.uint8)
+        mp_image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=gambar_rgb)
+        with self._kunci:
+            if self._landmarker is None:
+                return []
+            if self._gambar_statis:
+                hasil = self._landmarker.detect(mp_image)
+            else:
+                sekarang_ms = int(time.monotonic() * 1000)
+                ts_ms = max(self._last_ts_ms + 1, sekarang_ms)
+                self._last_ts_ms = ts_ms
+                hasil = self._landmarker.detect_for_video(mp_image, ts_ms)
+        if not hasil or not hasil.hand_landmarks:
+            return []
+        return [
+            np.array([[p.x, p.y, p.z] for p in tangan], dtype=np.float64)
+            for tangan in hasil.hand_landmarks
+        ]
+
+    def close(self):
+        with self._kunci:
+            if self._landmarker is not None:
+                self._landmarker.close()
+                self._landmarker = None
+
+
+class _DetektorLegacy:
+    """Pembungkus thread-safe untuk mp.solutions.hands (MediaPipe <= 0.10.x)."""
+
+    def __init__(self, hands_obj):
+        self._hands = hands_obj
+        self._kunci = threading.Lock()
+
+    def deteksi_rgb(self, gambar_rgb):
+        with self._kunci:
+            if self._hands is None:
+                return []
+            hasil = self._hands.process(gambar_rgb)
+        if not hasil or not hasil.multi_hand_landmarks:
+            return []
+        return [
+            np.array([[p.x, p.y, p.z] for p in tangan.landmark], dtype=np.float64)
+            for tangan in hasil.multi_hand_landmarks
+        ]
+
+    def close(self):
+        with self._kunci:
+            if self._hands is not None:
+                self._hands.close()
+                self._hands = None
+
+
 def buat_detektor(gambar_statis=False):
-    """Buat detektor MediaPipe Hands.
+    """Buat detektor tangan MediaPipe (otomatis memilih API Tasks atau Solutions).
 
     gambar_statis=True untuk dataset foto (tiap gambar berdiri sendiri),
     False untuk video (MediaPipe melacak tangan antar frame, lebih cepat).
@@ -144,18 +253,25 @@ def buat_detektor(gambar_statis=False):
     """
     try:
         import mediapipe as mp
-        mp_hands = mp.solutions.hands
-    except (ImportError, AttributeError) as error:
+    except ImportError as error:
         raise RuntimeError(
-            "MediaPipe tidak bisa dimuat atau versinya tidak punya mp.solutions. "
-            "Pastikan `pip install mediapipe` berhasil dan Python 3.10/3.11. "
-            f"Detail: {error}"
+            f"MediaPipe tidak bisa dimuat. Pastikan `pip install mediapipe` berhasil. Detail: {error}"
+        ) from error
+
+    if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
+        hands_obj = mp.solutions.hands.Hands(
+            static_image_mode=gambar_statis,
+            max_num_hands=config.MAKS_TANGAN,
+            min_detection_confidence=config.MIN_KEYAKINAN_DETEKSI,
+            min_tracking_confidence=config.MIN_KEYAKINAN_TRACKING,
         )
-    return mp_hands.Hands(
-        static_image_mode=gambar_statis,
-        max_num_hands=config.MAKS_TANGAN,
-        min_detection_confidence=config.MIN_KEYAKINAN_DETEKSI,
-        min_tracking_confidence=config.MIN_KEYAKINAN_TRACKING,
+        return _DetektorLegacy(hands_obj)
+
+    if hasattr(mp, "tasks"):
+        return _DetektorHandLandmarker(gambar_statis=gambar_statis)
+
+    raise RuntimeError(
+        "Versi MediaPipe yang terpasang tidak mendukung solutions maupun tasks HandLandmarker."
     )
 
 
@@ -168,6 +284,9 @@ def deteksi_landmark(gambar_bgr, detektor):
     import cv2
 
     gambar_rgb = cv2.cvtColor(gambar_bgr, cv2.COLOR_BGR2RGB)  # MediaPipe butuh RGB
+    if hasattr(detektor, "deteksi_rgb"):
+        return detektor.deteksi_rgb(gambar_rgb)
+
     hasil = detektor.process(gambar_rgb)
     if not hasil.multi_hand_landmarks:
         return []

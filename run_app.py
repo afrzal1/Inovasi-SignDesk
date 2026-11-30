@@ -108,6 +108,19 @@ def cek_dan_siapkan_model():
     else:
         print("[OK] Model terlatih siap digunakan (models/model_terbaik.joblib).", flush=True)
 
+    # Pastikan model MediaPipe hand_landmarker.task siap jika memakai MediaPipe 1.x Tasks API
+    try:
+        import mediapipe as mp
+        if not (hasattr(mp, "solutions") and hasattr(mp.solutions, "hands")):
+            sys.path.insert(0, str(BASE_DIR / "src"))
+            import features
+            if not features.MODEL_TASK_PATH.exists():
+                print("[INFO] Mengunduh model deteksi tangan MediaPipe (hand_landmarker.task)...", flush=True)
+            features.pastikan_model_hand_landmarker()
+            print("[OK] Model deteksi tangan MediaPipe siap (models/hand_landmarker.task).", flush=True)
+    except Exception as err:
+        print(f"[PERINGATAN] Gagal menyiapkan model MediaPipe: {err}", flush=True)
+
 
 def buka_browser_otomatis(url):
     """Tunggu hingga localhost aktif, lalu buka di browser default."""
