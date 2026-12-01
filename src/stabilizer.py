@@ -120,7 +120,13 @@ class PenstabilPrediksi:
         huruf_baru = None
         if durasi >= self.detik_stabil:
             huruf_baru = mayoritas
-            self.teks += huruf_baru
+            if len(huruf_baru) > 1:
+                # Kata/frasa dari kamus kustom: pisahkan dengan spasi otomatis
+                if self.teks and not self.teks.endswith(" "):
+                    self.teks += " "
+                self.teks += huruf_baru + " "
+            else:
+                self.teks += huruf_baru
             self.huruf_terakhir_masuk = huruf_baru
             self.waktu_boleh_sama_lagi = waktu + self.detik_jeda_huruf_sama
             # Bersihkan riwayat lama dan mulai hitung ulang setelah masa jeda
@@ -214,6 +220,15 @@ def uji_penstabil():
     penstabil.reset()
     assert penstabil.teks == ""
     print("[OK] Skenario 5: Fungsi spasi, hapus (backspace), dan reset bekerja dengan benar.")
+
+    # Skenario 6: Kata dari kamus kustom (lebih dari 1 huruf) otomatis diberi spasi
+    penstabil.reset()
+    penstabil.perbarui("A", 0.9, waktu=0.0)
+    penstabil.perbarui("A", 0.9, waktu=1.0)
+    penstabil.perbarui("TERIMA KASIH", 0.9, waktu=2.0)
+    penstabil.perbarui("TERIMA KASIH", 0.9, waktu=3.0)
+    assert penstabil.teks == "A TERIMA KASIH ", f"Seharusnya 'A TERIMA KASIH ', dapat: {penstabil.teks!r}"
+    print("[OK] Skenario 6: Kata kamus kustom otomatis tersusun dengan spasi.")
     print("\nSemua pengujian stabilizer BERHASIL!")
 
 

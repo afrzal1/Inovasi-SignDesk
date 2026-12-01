@@ -109,6 +109,12 @@ Sumber data B: rekaman sendiri (webcam) ──► collect_data.py ────�
 - Huruf baru dimasukkan ke teks hanya jika **stabil sekitar 1 detik**, dan harus ada jeda (tangan turun/berubah) sebelum huruf yang sama bisa dimasukkan lagi.
 - Semua angka ini disimpan di `config.py` agar mudah diatur.
 
+### 3.7 Kamus Gestur Kustom (Tambah Gestur Sendiri)
+
+- Pengguna dapat menekan tombol **`➕ Tambah Kamus`** di antarmuka untuk merekam gestur 1 atau 2 tangan secara langsung dari webcam beserta arti kata/frasanya.
+- Sistem mengambil 12 sampel vektor landmark (127 angka) lalu mencocokkannya secara *real-time* menggunakan jarak RMS 3D terhadap *centroid* dan sampel terdekat sebelum fallback ke model alfabet A–Z.
+- Penjelasan teknis dan panduan lengkapnya tersedia di [README_KAMUS_KUSTOM.md](README_KAMUS_KUSTOM.md).
+
 ---
 
 ## 4. Teknologi
@@ -130,6 +136,9 @@ Kunci (pin) versi semua pustaka di `requirements.txt` supaya semua anggota tim p
 ```text
 signdesk/
 ├── README.md
+├── README_KAMUS_KUSTOM.md     # dokumentasi cara kerja fitur Kamus Gestur Kustom
+├── JALANKAN_APLIKASI.bat      # peluncur 1-klik otomatis (Windows)
+├── run_app.py                 # peluncur Python otomatis + auto-install
 ├── requirements.txt
 ├── config.py                  # semua pengaturan (ambang, N frame, path)
 ├── data/
@@ -145,6 +154,7 @@ signdesk/
 │   ├── extract_from_images.py # landmark dari dataset gambar
 │   ├── train.py               # latih model
 │   ├── evaluate.py            # evaluasi per penutur + confusion matrix
+│   ├── custom_dictionary.py   # kamus gestur kustom buatan pengguna
 │   ├── stabilizer.py          # penstabil prediksi
 │   ├── text_to_sign.py        # teks → urutan gambar isyarat
 │   └── realtime.py            # demo OpenCV sederhana

@@ -64,3 +64,9 @@ RF_JUMLAH_POHON = 300
 MLP_LAPISAN = (128, 64)
 MLP_MAKS_ITERASI = 500
 FILE_GAMBAR_CONFUSION = REPORTS_DIR / "confusion_matrix.png"
+
+# ---------- Kamus Gestur Kustom (User-Defined) ----------
+FILE_KAMUS_KUSTOM = BASE_DIR / "data" / "kamus_kustom.json"
+AMBANG_JARAK_KAMUS = 0.22       # jarak RMS maksimal agar dianggap cocok (>= AMBANG_KEYAKINAN)
+JUMLAH_SAMPEL_KAMUS = 12        # jumlah frame yang direkam saat menambah 1 gestur baru
+JEDA_SIAP_KAMUS_DETIK = 2.0     # hitungan mundur persiapan sebelum merekam gestur
