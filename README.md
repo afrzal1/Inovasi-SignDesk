@@ -54,8 +54,9 @@ Webcam
   │  (vektor fitur ±127 angka)
   ▼
 [3] Klasifikasi — model ML (Random Forest / MLP) + pengaman jumlah tangan,
-                  gerbang jarak geometri (OOD) untuk menolak pose netral/asing,
-                  serta verifikasi kelurusan jari (M vs N) → huruf + skor keyakinan
+                  gerbang jarak geometri (OOD) & jarak kontak 2-tangan (Q/W/dll),
+                  verifikasi kelurusan jari (M vs N), ibu jari (L vs angka 1),
+                  serta sensor 1 lengan khusus huruf Z (on-demand) → huruf + keyakinan
   │
   ▼
 [4] Penstabil — voting beberapa frame terakhir (8 frame) + ambang keyakinan + tahan ±1 detik
@@ -65,7 +66,8 @@ Webcam
   │
   ▼
 [6] Antarmuka — tampilan Pengunjung / Petugas (Streamlit, inferensi non-blocking
-                di background thread + Mode Lokal Cepat MJPEG / cadangan WebRTC)
+                di background thread + Mode Lokal Cepat MJPEG / cadangan WebRTC
+                + tombol Keluar Aplikasi yang menutup proses CMD secara bersih)
 ```
 
 ### 3.2 Alur Teks → Isyarat (versi MVP)
@@ -75,9 +77,10 @@ Petugas mengetik teks
   ▼
 Normalisasi (huruf besar, buang karakter tak didukung)
   ▼
-Cocokkan tiap huruf ke gambar isyarat (folder assets/alfabet/)
+Cocokkan kata/frasa ke Kamus Kustom (assets/kamus/) terlebih dahulu;
+kata lainnya dieja per huruf ke gambar isyarat (folder assets/alfabet/)
   ▼
-Tampilkan urutan gambar (grid atau slideshow)
+Tampilkan urutan gambar (grid kartu alfabet & kartu Kamus Kustom)
 ```
 
 ### 3.3 Alur Pelatihan Model (dikerjakan offline)
@@ -104,8 +107,8 @@ Sumber data B: rekaman sendiri (webcam) ──► collect_data.py ────�
 3. **Normalisasi bersama** untuk semua titik: kurangi titik pusat, lalu bagi dengan skala (jarak maksimum). Normalisasi bersama menjaga hubungan posisi antar dua tangan, yang penting untuk huruf dua tangan.
 4. Jika hanya 1 tangan: isi slot tangan kedua dengan nol dan tambahkan fitur penanda jumlah tangan.
 5. Gunakan **fungsi ekstraksi yang sama persis** untuk pelatihan dan real-time, disertai **penyeragaman normalisasi 3D** dan deduplikasi data lintas CSV agar fitur training dan kamera live 100% konsisten. Perbedaan kecil antar keduanya adalah sumber bug paling umum ("akurat saat training, ngawur saat dipakai").
-6. Pada pelatihan (`src/train.py`), data diperkaya dengan **augmentasi cermin horizontal** serta **augmentasi rotasi sudut ringan & *jitter* landmark** (agar lebih tahan variasi jarak dan kemiringan kamera), lalu dibangun **profil prototipe per kelas** untuk gerbang OOD (menolak pose netral seperti telapak terbuka angka 5) dan **pengaman jumlah tangan** (1 tangan vs 2 tangan).
-7. Khusus huruf 2-tangan yang hanya berbeda 1 jari (`M` vs `N`), diterapkan **verifikasi simetris rasio kelurusan jari manis** agar tetap akurat meski telapak kiri/kanan ditukar atau posisi kamera agak jauh.
+6. Pada pelatihan (`src/train.py`), data diperkaya dengan **augmentasi cermin horizontal** serta **augmentasi rotasi sudut ringan & *jitter* landmark** (agar lebih tahan variasi jarak dan kemiringan kamera), lalu dibangun **profil prototipe per kelas** untuk gerbang OOD (menolak pose netral seperti telapak terbuka angka 5), **gerbang jarak kontak & pergelangan 2-tangan** (mencegah huruf 2-tangan seperti `Q` dan `W` terbaca saat kedua tangan berjauhan), dan **pengaman jumlah tangan** (1 tangan vs 2 tangan).
+7. Diterapkan verifikasi geometri ringan untuk kasus khusus yang rawan tertukar: **verifikasi simetris rasio kelurusan jari manis** (`M` vs `N`), **verifikasi posisi ibu jari keluar** (`L` vs gestur angka `1`), serta **sensor 1 lengan *on-demand*** (`src/arm_z_sensor.py` memakai MediaPipe PoseLandmarker Lite) yang **hanya aktif khusus untuk huruf `Z`** (0 ms beban pada 25 huruf lainnya).
 
 ### 3.6 Penstabil prediksi (supaya teks tidak "berantakan")
 
@@ -117,7 +120,8 @@ Sumber data B: rekaman sendiri (webcam) ──► collect_data.py ────�
 ### 3.7 Kamus Gestur Kustom (Tambah Gestur Sendiri)
 
 - Pengguna dapat menekan tombol **`➕ Tambah Kamus`** di antarmuka untuk merekam gestur 1 atau 2 tangan secara langsung dari webcam beserta arti kata/frasanya.
-- Sistem mengambil 12 sampel vektor landmark (127 angka) lalu mencocokkannya secara *real-time* menggunakan jarak RMS 3D terhadap *centroid* dan sampel terdekat sebelum fallback ke model alfabet A–Z.
+- Sistem mengambil 12 sampel vektor landmark (127 angka) sekaligus menyimpan **gambar sampel otomatis** (potongan area tangan saja tanpa wajah atau ilustrasi skeleton 2D) di `assets/kamus/`, dengan opsi mengganti foto sampel.
+- Gestur kustom dicocokkan secara *real-time* menggunakan jarak RMS 3D terhadap *centroid* dan sampel terdekat sebelum fallback ke model alfabet A–Z, serta **tampil otomatis sebagai kartu gambar** di Sisi Petugas (Teks → Isyarat) ketika kata/frasa tersebut diketik.
 - Penjelasan teknis dan panduan lengkapnya tersedia di [README_KAMUS_KUSTOM.md](README_KAMUS_KUSTOM.md).
 
 ---
@@ -127,7 +131,7 @@ Sumber data B: rekaman sendiri (webcam) ──► collect_data.py ────�
 | Komponen | Pilihan | Alasan |
 |---|---|---|
 | Bahasa | Python 3.10/3.11 | Ekosistem ML paling mudah untuk pemula (cek kompatibilitas MediaPipe sebelum memakai versi Python yang lebih baru) |
-| Deteksi tangan | MediaPipe Hands | Gratis, cepat, berjalan di CPU |
+| Deteksi tangan & lengan Z | MediaPipe Hands + PoseLandmarker Lite (khusus huruf Z) | Gratis, cepat, berjalan di CPU; sensor lengan hanya menyala *on-demand* untuk huruf Z |
 | Kamera/gambar | OpenCV | Standar untuk pengolahan video |
 | Model | scikit-learn (Random Forest, MLP) | Mudah, cepat dilatih, tanpa GPU |
 | Aplikasi | Streamlit + OpenCV MJPEG lokal (utama) & streamlit-webrtc (cadangan) | Antarmuka web dengan streaming kamera lokal berlatensi rendah (tanpa *round-trip* WebRTC) dan fallback WebRTC |
@@ -152,19 +156,21 @@ signdesk/
 │   └── README.md              # sumber, lisensi, cara unduh
 ├── models/                    # model terlatih (.joblib)
 ├── assets/
-│   └── alfabet/               # gambar isyarat A–Z untuk Teks → Isyarat
+│   ├── alfabet/               # gambar isyarat A–Z untuk Teks → Isyarat
+│   └── kamus/                 # gambar sampel gestur Kamus Kustom (otomatis/unggah)
 ├── src/
-│   ├── features.py            # ekstraksi, normalisasi 3D, skeleton, filter OOD & M/N (dipakai bersama)
+│   ├── features.py            # ekstraksi, normalisasi 3D, skeleton, filter OOD, kontak 2-tangan, M/N & L (dipakai bersama)
+│   ├── arm_z_sensor.py        # sensor 1 lengan on-demand khusus huruf Z (MediaPipe PoseLandmarker Lite)
 │   ├── collect_data.py        # rekam data sendiri lewat webcam
 │   ├── extract_from_images.py # landmark dari dataset gambar
-│   ├── train.py               # latih model + augmentasi cermin/rotasi/jitter + profil OOD
+│   ├── train.py               # latih model + augmentasi cermin/rotasi/jitter + profil OOD & kontak 2-tangan
 │   ├── evaluate.py            # evaluasi per penutur + confusion matrix
-│   ├── custom_dictionary.py   # kamus gestur kustom buatan pengguna
+│   ├── custom_dictionary.py   # kamus gestur kustom + gambar sampel tangan
 │   ├── stabilizer.py          # penstabil prediksi
-│   ├── text_to_sign.py        # teks → urutan gambar isyarat
+│   ├── text_to_sign.py        # teks → urutan gambar isyarat (alfabet & Kamus Kustom)
 │   └── realtime.py            # demo OpenCV sederhana
 ├── app/
-│   └── app.py                 # aplikasi Streamlit (Mode Loket + kamera MJPEG lokal/WebRTC)
+│   └── app.py                 # aplikasi Streamlit (Mode Loket + MJPEG lokal/WebRTC + tombol Keluar & tutup CMD)
 └── reports/                   # hasil evaluasi, grafik, catatan uji pengguna
 ```
 
@@ -280,9 +286,9 @@ Satu orang boleh memegang dua peran. Yang penting setiap peran punya penanggung 
 | Model akurat di data uji tapi gagal di dunia nyata | Split per penutur, tambah data sendiri, uji di berbagai kondisi |
 | Label tangan kiri/kanan tertukar | Urutkan tangan berdasarkan posisi x (lihat 3.5) |
 | Fitur training dan real-time berbeda | Satu fungsi ekstraksi bersama di `features.py` + normalisasi ulang 3D |
-| Pose netral (mis. telapak terbuka) atau huruf mirip (`M`/`N`) salah terbaca | Pengaman jumlah tangan, gerbang jarak geometri (OOD), verifikasi kelurusan jari `M`/`N`, dan augmentasi rotasi+jitter |
+| Pose netral (telapak terbuka, angka `1`, atau 2 tangan berjauhan pada `Q`/`W`) & huruf mirip (`M`/`N`) salah terbaca | Pengaman jumlah tangan, gerbang jarak geometri (OOD), gerbang kontak 2-tangan, verifikasi `M`/`N` & `L`, serta augmentasi rotasi+jitter |
 | Kamera terasa laggy atau *delay* tinggi di browser | Inferensi MediaPipe non-blocking di *background thread* + Mode Kamera Lokal Cepat (MJPEG) dengan fallback WebRTC |
-| Huruf bergerak (J, Z) tidak terdeteksi | Tandai eksperimental, dokumentasikan, jadikan bahan Fase 2 |
+| Huruf `Z` (butuh bentuk 1 lengan) dan huruf bergerak (`J`) sulit terdeteksi | Sensor 1 lengan *on-demand* khusus `Z` (`arm_z_sensor.py`), tandai eksperimental, dan siapkan model sekuens untuk Fase 2 |
 | Kesulitan mengakses komunitas Tuli | Mulai dari SLB atau organisasi disabilitas kampus sejak minggu 1 |
 | Versi pustaka bentrok antar anggota | Pin versi di `requirements.txt`, pakai virtual environment |
 | Lingkup membengkak | Pegang daftar "di luar cakupan" di bagian 2 |
