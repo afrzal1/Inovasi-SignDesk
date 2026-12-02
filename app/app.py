@@ -25,6 +25,7 @@ Jalankan dari folder utama:
 
 import atexit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 import sys
 import threading
 import time
@@ -43,8 +44,9 @@ import numpy as np
 import streamlit as st
 from streamlit_webrtc import WebRtcMode, webrtc_streamer
 
+import arm_z_sensor
 import config
-from custom_dictionary import KamusKustom
+from custom_dictionary import KamusKustom, potong_gambar_sampel_tangan
 import features
 from stabilizer import PenstabilPrediksi
 import text_to_sign
@@ -70,6 +72,7 @@ class StatusLoketBersama:
         self.ada_tangan = False
         self.sumber_prediksi = "Alfabet"
         self.detektor = None
+        self.sensor_lengan_z = None
         self.waktu_frame_terakhir = 0.0
 
         # Status perekaman gestur kustom
@@ -79,6 +82,7 @@ class StatusLoketBersama:
         self.rekam_batas_waktu = 0.0
         self.rekam_target_sampel = config.JUMLAH_SAMPEL_KAMUS
         self.rekam_sampel = []
+        self.rekam_gambar_sampel = None
         self.rekam_pesan = ""
         self.rekam_status_pesan = ""
 
@@ -90,6 +94,7 @@ class StatusLoketBersama:
         self._antre_profil = None
         self._worker_berjalan = False
         self._landmark_terakhir = []
+        self._lengan_z_terakhir = None
         self._info_overlay_terakhir = dict(
             huruf_tampil="-",
             keyakinan=0.0,
@@ -98,6 +103,7 @@ class StatusLoketBersama:
             ada_tangan=False,
             sumber="Alfabet",
             status_rekam=None,
+            lengan_z=None,
         )
         self._error_inferensi = ""
 
@@ -106,6 +112,28 @@ class StatusLoketBersama:
             if self.detektor is None:
                 self.detektor = features.buat_detektor(gambar_statis=False)
             return self.detektor
+
+    def ambil_sensor_lengan_z(self):
+        with self.kunci:
+            if self.sensor_lengan_z is None:
+                self.sensor_lengan_z = arm_z_sensor.SensorLenganZ(gambar_statis=False)
+            return self.sensor_lengan_z
+
+    def tutup(self):
+        """Tutup detektor MediaPipe tangan & sensor lengan Z secara rapi."""
+        with self.kunci:
+            if self.detektor is not None:
+                try:
+                    self.detektor.close()
+                except Exception:
+                    pass
+                self.detektor = None
+            if self.sensor_lengan_z is not None:
+                try:
+                    self.sensor_lengan_z.close()
+                except Exception:
+                    pass
+                self.sensor_lengan_z = None
 
     def kirim_frame_untuk_inferensi(self, img_bgr, model, profil_kelas=None):
         """Serahkan frame terbaru ke thread inferensi tanpa memblokir aliran video."""
@@ -152,17 +180,29 @@ class StatusLoketBersama:
                     gunakan_kamus=self.kamus_aktif(),
                     profil_kelas=profil_kelas,
                 )
+
+                # Sensor lengan (PoseLandmarker Lite) HANYA aktif untuk kandidat huruf Z
+                titik_lengan_z = None
+                if sumber != "Kamus" and not self.rekam_aktif:
+                    sensor_z = self.ambil_sensor_lengan_z()
+                    huruf_mentah, keyakinan, titik_lengan_z = sensor_z.periksa_huruf_z(
+                        frame_deteksi, landmark, huruf_mentah, keyakinan
+                    )
+
                 info = self.perbarui_dari_frame(
                     huruf_mentah,
                     keyakinan,
-                    ada_tangan=(vektor is not None),
+                    ada_tangan=(vektor is not None) or (titik_lengan_z is not None),
                     vektor=vektor,
                     sumber=sumber,
+                    frame_bgr=frame_deteksi,
+                    landmark=landmark,
                 )
                 with self.kunci:
                     self._landmark_terakhir = features.haluskan_landmark(
                         landmark, self._landmark_terakhir
                     )
+                    self._lengan_z_terakhir = titik_lengan_z
                     self._info_overlay_terakhir = info
                     self._error_inferensi = ""
             except Exception as exc:
@@ -175,6 +215,7 @@ class StatusLoketBersama:
         with self.kunci:
             info = dict(self._info_overlay_terakhir)
             info["teks"] = self.penstabil.teks
+            info["lengan_z"] = self._lengan_z_terakhir
             if self.rekam_aktif:
                 if sekarang < self.rekam_mulai_waktu:
                     info["status_rekam"] = {
@@ -226,6 +267,7 @@ class StatusLoketBersama:
             self.rekam_batas_waktu = self.rekam_mulai_waktu + 10.0
             self.rekam_target_sampel = max(3, int(target_sampel))
             self.rekam_sampel = []
+            self.rekam_gambar_sampel = None
             self.rekam_pesan = ""
             self.rekam_status_pesan = ""
         return True
@@ -234,6 +276,7 @@ class StatusLoketBersama:
         with self.kunci:
             self.rekam_aktif = False
             self.rekam_sampel = []
+            self.rekam_gambar_sampel = None
             self.rekam_pesan = "Perekaman gestur dibatalkan."
             self.rekam_status_pesan = "info"
 
@@ -242,7 +285,9 @@ class StatusLoketBersama:
             self.rekam_pesan = ""
             self.rekam_status_pesan = ""
 
-    def perbarui_dari_frame(self, huruf_mentah, keyakinan, ada_tangan, vektor=None, sumber="Alfabet"):
+    def perbarui_dari_frame(
+        self, huruf_mentah, keyakinan, ada_tangan, vektor=None, sumber="Alfabet", frame_bgr=None, landmark=None
+    ):
         sekarang = time.monotonic()
         with self.kunci:
             self.waktu_frame_terakhir = sekarang
@@ -271,15 +316,32 @@ class StatusLoketBersama:
 
                 if vektor is not None:
                     self.rekam_sampel.append(np.asarray(vektor, dtype=np.float32).copy())
+                    # Tangkap 1 gambar sampel crop area tangan saja (tanpa wajah) di tengah rekaman
+                    titik_tangkap = max(1, self.rekam_target_sampel // 2)
+                    if (
+                        frame_bgr is not None
+                        and landmark
+                        and (self.rekam_gambar_sampel is None or len(self.rekam_sampel) == titik_tangkap)
+                    ):
+                        cermin_tampilan = config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN
+                        potongan = potong_gambar_sampel_tangan(
+                            frame_bgr, landmark, ukuran=240, cermin=cermin_tampilan
+                        )
+                        if potongan is not None:
+                            self.rekam_gambar_sampel = potongan
 
                 terkumpul = len(self.rekam_sampel)
                 if terkumpul >= self.rekam_target_sampel or sekarang > self.rekam_batas_waktu:
                     if terkumpul >= 3:
                         try:
-                            info_simpan = self.kamus.tambah_gestur(self.rekam_arti, self.rekam_sampel)
+                            info_simpan = self.kamus.tambah_gestur(
+                                self.rekam_arti,
+                                self.rekam_sampel,
+                                gambar_sampel_bgr=self.rekam_gambar_sampel,
+                            )
                             self.rekam_pesan = (
                                 f"Gestur '{info_simpan['arti']}' ({info_simpan['jumlah_tangan']} tangan, "
-                                f"{info_simpan['jumlah_sampel']} sampel) berhasil disimpan ke kamus!"
+                                f"{info_simpan['jumlah_sampel']} sampel + gambar sampel) berhasil disimpan ke kamus!"
                             )
                             self.rekam_status_pesan = "sukses"
                         except Exception as err:
@@ -294,6 +356,7 @@ class StatusLoketBersama:
 
                     self.rekam_aktif = False
                     self.rekam_sampel = []
+                    self.rekam_gambar_sampel = None
                     self.penstabil.riwayat.clear()
                     self.penstabil.huruf_kandidat = None
                     self.penstabil.waktu_mulai_stabil = None
@@ -688,12 +751,14 @@ def prediksi_gabungan(model, kamus, vektor, gunakan_kamus=True, profil_kelas=Non
 
 
 def gambar_overlay_video(img, landmark, info):
-    """Gambar skeleton tangan, prediksi huruf/gestur, bar stabilisasi, dan teks secara ringan."""
+    """Gambar skeleton tangan (dan lengan khusus Z), prediksi huruf/gestur, bar stabilisasi, dan teks."""
     cermin_tampilan = config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN
     if cermin_tampilan:
         img = cv2.flip(img, 1)
 
     features.gambar_skeleton_tangan(img, landmark, cermin_x=cermin_tampilan)
+    if info.get("lengan_z"):
+        arm_z_sensor.gambar_skeleton_lengan_z(img, info["lengan_z"], cermin_x=cermin_tampilan)
 
     tinggi, lebar = img.shape[:2]
     # Gelapkan hanya pita bar atas & bawah (jauh lebih cepat daripada menyalin seluruh frame)
@@ -758,9 +823,11 @@ def gambar_overlay_video(img, landmark, info):
             skala_font = 0.68
         else:
             label_atas = f"Huruf: {huruf} ({persen}%)"
-            if huruf in config.HURUF_EKSPERIMENTAL:
+            if huruf == "Z" and info.get("lengan_z"):
+                label_atas += " [sensor lengan]"
+            elif huruf in config.HURUF_EKSPERIMENTAL:
                 label_atas += " [eksperimental]"
-            skala_font = 0.8
+            skala_font = 0.78
         cv2.putText(img, label_atas, (14, 32), cv2.FONT_HERSHEY_SIMPLEX, skala_font, warna, 2)
 
         # Bar progres stabilisasi 1 detik
@@ -910,32 +977,63 @@ def tampilkan_kamus_kustom(status_bersama):
 
     daftar = status_bersama.kamus.daftar_ringkas()
     if daftar:
-        with st.expander(f"Lihat Daftar Kamus Kustom ({len(daftar)})", expanded=False):
-            st.caption("Hanya menyimpan angka koordinat tangan (tanpa foto/video) di `data/kamus_kustom.json`.")
-            for item in daftar:
-                c1, c2 = st.columns([4, 1])
-                with c1:
-                    st.markdown(
-                        f"**{item['arti']}** — {item['jumlah_tangan']} tangan "
-                        f"({item['jumlah_sampel']} sampel)"
-                    )
-                with c2:
-                    if st.button("Hapus", key=f"hapus_kamus_{item['id']}", use_container_width=True):
-                        status_bersama.kamus.hapus_gestur(item["id"])
-                        st.rerun()
+        with st.expander(f"Lihat Daftar Kamus Kustom ({len(daftar)})", expanded=True):
+            st.caption(
+                "Setiap gestur dilengkapi gambar sampel (potongan area tangan saja / ilustrasi landmark) "
+                "di `assets/kamus/` dan dapat tampil otomatis di Sisi Petugas (Teks -> Isyarat)."
+            )
+            kolom_per_baris = 3
+            for mulai in range(0, len(daftar), kolom_per_baris):
+                potongan = daftar[mulai : mulai + kolom_per_baris]
+                kolom_kartu = st.columns(kolom_per_baris)
+                for kol, item in zip(kolom_kartu, potongan):
+                    with kol:
+                        with st.container(border=True):
+                            path_img = item.get("path_gambar")
+                            if path_img is not None and Path(path_img).exists():
+                                st.image(str(path_img), use_container_width=True)
+                            else:
+                                st.markdown(
+                                    f"<div style='border:1px dashed #666; border-radius:8px; padding:24px 6px; "
+                                    f"text-align:center; background:#1c2028; color:#eee;'>"
+                                    f"<b>{item['arti']}</b></div>",
+                                    unsafe_allow_html=True,
+                                )
+                            st.markdown(f"**{item['arti']}**")
+                            st.caption(f"{item['jumlah_tangan']} tangan • {item['jumlah_sampel']} sampel")
+
+                            unggah = st.file_uploader(
+                                "Ganti foto sampel",
+                                type=["png", "jpg", "jpeg"],
+                                key=f"upload_kamus_{item['id']}",
+                                label_visibility="collapsed",
+                            )
+                            if unggah is not None:
+                                data_bytes = np.frombuffer(unggah.getvalue(), dtype=np.uint8)
+                                img_baru = cv2.imdecode(data_bytes, cv2.IMREAD_COLOR)
+                                if img_baru is not None:
+                                    status_bersama.kamus.perbarui_gambar_gestur(item["id"], img_baru)
+                                    st.rerun()
+
+                            if st.button("🗑️ Hapus", key=f"hapus_kamus_{item['id']}", use_container_width=True):
+                                status_bersama.kamus.hapus_gestur(item["id"])
+                                st.rerun()
 
 
-def tampilkan_kolom_petugas():
-    """Kolom kanan: input balasan petugas dan tampilan urutan gambar isyarat (fingerspelling)."""
+def tampilkan_kolom_petugas(status_bersama=None):
+    """Kolom kanan: input balasan petugas dan tampilan urutan gambar isyarat (alfabet & kamus kustom)."""
     st.subheader("Sisi Petugas (Teks -> Isyarat)")
-    st.caption("Ketik balasan singkat untuk pengunjung, lalu tampilkan sebagai urutan huruf isyarat BISINDO.")
+    st.caption(
+        "Ketik balasan singkat untuk pengunjung. Kata yang ada di Kamus Kustom otomatis "
+        "tampil sebagai gambar sampel kamus; kata lainnya dieja per huruf BISINDO."
+    )
 
     with st.form("form_balasan_petugas", clear_on_submit=False):
         input_teks = st.text_input(
             "Ketik balasan petugas (huruf A-Z):",
             value=st.session_state.get("teks_petugas_terakhir", "HALO SILAKAN"),
             max_chars=60,
-            placeholder="Contoh: NAMA SIAPA",
+            placeholder="Contoh: HALO ADIKARA",
         )
         tombol_tampil = st.form_submit_button("Tampilkan sebagai isyarat", use_container_width=True)
 
@@ -943,7 +1041,8 @@ def tampilkan_kolom_petugas():
         st.session_state["teks_petugas_terakhir"] = input_teks
 
     teks_aktif = st.session_state.get("teks_petugas_terakhir", input_teks)
-    hasil = text_to_sign.teks_ke_isyarat(teks_aktif)
+    kamus_aktif = status_bersama.kamus if status_bersama is not None else None
+    hasil = text_to_sign.teks_ke_isyarat(teks_aktif, kamus=kamus_aktif)
 
     if hasil["karakter_dibuang"]:
         dibuang_str = ", ".join(repr(k) for k in hasil["karakter_dibuang"])
@@ -958,6 +1057,18 @@ def tampilkan_kolom_petugas():
     ada_eksperimental = False
     Kolom_Per_Baris = 6
     for indeks_kata, kata in enumerate(hasil["kata_isyarat"], start=1):
+        adalah_kamus = len(kata) == 1 and kata[0].get("dari_kamus", False)
+        if adalah_kamus:
+            st.markdown(f"**Kata {indeks_kata}: {kata[0]['huruf']}** *(Kamus Kustom)*")
+            kol_k, _ = st.columns([2, 4])
+            with kol_k:
+                item = kata[0]
+                if item["path_gambar"] is not None and Path(item["path_gambar"]).exists():
+                    st.image(str(item["path_gambar"]), caption=f"⭐ {item['huruf']}", use_container_width=True)
+                else:
+                    st.info(f"Gestur kamus: **{item['huruf']}**")
+            continue
+
         huruf_kata = "".join(item["huruf"] for item in kata)
         st.markdown(f"**Kata {indeks_kata}: {huruf_kata}**")
 
@@ -983,9 +1094,27 @@ def tampilkan_kolom_petugas():
 
     if ada_eksperimental:
         st.caption(
-            "*Catatan: Huruf **J** dan **Z** pada BISINDO aslinya melibatkan gerakan; "
-            "pada MVP ini ditampilkan sebagai pose statis (eksperimental)."
+            "*Catatan: Huruf **J** dan **Z** pada BISINDO aslinya melibatkan gerakan/lengan; "
+            "untuk **Z**, sensor lengan otomatis aktif saat pose Z diperagakan."
         )
+
+
+def matikan_aplikasi_dan_cmd(server_kamera, status_bersama):
+    """Hentikan kamera, tutup server MJPEG & detektor, lalu matikan proses Streamlit/CMD dengan bersih."""
+    try:
+        server_kamera.tutup_semua()
+    except Exception:
+        pass
+    try:
+        status_bersama.tutup()
+    except Exception:
+        pass
+
+    def _keluar_tertunda():
+        time.sleep(0.6)
+        os._exit(0)
+
+    threading.Thread(target=_keluar_tertunda, name="SignDesk-Shutdown", daemon=True).start()
 
 
 def main():
@@ -994,12 +1123,29 @@ def main():
         layout="wide",
     )
 
-    st.title("SignDesk — Mode Loket Komunikasi Alfabet BISINDO")
+    status_bersama = muat_status_bersama()
+    server_kamera = muat_server_kamera_lokal()
+
+    kol_judul, kol_keluar = st.columns([5, 1])
+    with kol_judul:
+        st.title("SignDesk — Mode Loket Komunikasi Alfabet BISINDO")
+    with kol_keluar:
+        st.write("")
+        if st.button("🚪 Keluar Aplikasi", type="secondary", use_container_width=True):
+            st.session_state["sedang_keluar"] = True
+
+    if st.session_state.get("sedang_keluar"):
+        matikan_aplikasi_dan_cmd(server_kamera, status_bersama)
+        st.success(
+            "✅ **Aplikasi SignDesk telah dihentikan dengan aman.**\n\n"
+            "Kamera telah dilepaskan dan proses terminal/CMD otomatis ditutup. "
+            "Anda dapat menutup tab browser ini."
+        )
+        st.stop()
+
     st.warning(f"**Disclaimer:** {DISCLAIMER_UTAMA}")
     st.caption(INFO_PRIVASI)
 
-    status_bersama = muat_status_bersama()
-    server_kamera = muat_server_kamera_lokal()
     model, nama_model, profil_kelas, pesan_error_model = muat_model_terlatih()
 
     kol_pengunjung, kol_petugas = st.columns(2, gap="large")
@@ -1148,7 +1294,7 @@ def main():
             tampilkan_kamus_kustom(status_bersama)
 
     with kol_petugas:
-        tampilkan_kolom_petugas()
+        tampilkan_kolom_petugas(status_bersama)
 
     st.divider()
     st.caption(

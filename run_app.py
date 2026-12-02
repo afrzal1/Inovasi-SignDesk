@@ -1,4 +1,4 @@
-﻿"""Script peluncur otomatis SignDesk (1-click runner).
+"""Script peluncur otomatis SignDesk (1-click runner).
 
 Fungsi:
 1. Memeriksa modul Python yang dibutuhkan (joblib, streamlit, cv2, mediapipe, sklearn, pandas, numpy, dll).
@@ -111,13 +111,20 @@ def cek_dan_siapkan_model():
     # Pastikan model MediaPipe hand_landmarker.task siap jika memakai MediaPipe 1.x Tasks API
     try:
         import mediapipe as mp
+        sys.path.insert(0, str(BASE_DIR / "src"))
         if not (hasattr(mp, "solutions") and hasattr(mp.solutions, "hands")):
-            sys.path.insert(0, str(BASE_DIR / "src"))
             import features
             if not features.MODEL_TASK_PATH.exists():
                 print("[INFO] Mengunduh model deteksi tangan MediaPipe (hand_landmarker.task)...", flush=True)
             features.pastikan_model_hand_landmarker()
             print("[OK] Model deteksi tangan MediaPipe siap (models/hand_landmarker.task).", flush=True)
+
+        # Pastikan model pose lengan ringan (khusus huruf Z) siap
+        import arm_z_sensor
+        if not arm_z_sensor.MODEL_POSE_PATH.exists():
+            print("[INFO] Mengunduh model sensor lengan khusus huruf Z (pose_landmarker_lite.task)...", flush=True)
+        arm_z_sensor.pastikan_model_pose_landmarker()
+        print("[OK] Model sensor lengan khusus huruf Z siap (models/pose_landmarker_lite.task).", flush=True)
     except Exception as err:
         print(f"[PERINGATAN] Gagal menyiapkan model MediaPipe: {err}", flush=True)
 

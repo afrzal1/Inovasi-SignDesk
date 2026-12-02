@@ -186,10 +186,20 @@ def bangun_profil_kelas(X_latih, y_latih, maks_prototipe=32):
                 proto = pts.copy()
             d_all = np.sqrt(np.sum((pts[:, None, :] - proto[None, :, :]) ** 2, axis=2) / n_titik)
             d_min = d_all.min(axis=1)
-            bank[nh] = {
+            info_bank = {
                 "prototipe": proto,
                 "radius_p95": float(np.percentile(d_min, 95)),
             }
+            if nh == 2:
+                celah_list = []
+                perg_list = []
+                for row in sub_nh:
+                    c_rel, p_rel = features.hitung_jarak_antar_tangan(row)
+                    celah_list.append(c_rel)
+                    perg_list.append(p_rel)
+                info_bank["celah_p95"] = float(np.percentile(celah_list, 95))
+                info_bank["pergelangan_p95"] = float(np.percentile(perg_list, 95))
+            bank[nh] = info_bank
         profil[str(label)] = {
             "tangan_valid": tangan_valid,
             "bank": bank,

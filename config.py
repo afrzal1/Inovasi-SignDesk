@@ -14,6 +14,7 @@ RAW_IMAGES_DIR = BASE_DIR / "data" / "raw_images"
 LANDMARKS_DIR = BASE_DIR / "data" / "landmarks"
 MODELS_DIR = BASE_DIR / "models"
 ASSETS_ALFABET_DIR = BASE_DIR / "assets" / "alfabet"
+ASSETS_KAMUS_DIR = BASE_DIR / "assets" / "kamus"
 REPORTS_DIR = BASE_DIR / "reports"
 
 MODEL_PATH = MODELS_DIR / "model_terbaik.joblib"
@@ -34,6 +35,7 @@ MAKS_TANGAN = 2
 MIN_KEYAKINAN_DETEKSI = 0.55
 MIN_KEYAKINAN_TRACKING = 0.60
 SMOOTHING_LANDMARK_ALPHA = 0.78  # penghalusan visual titik skeleton (0-1, makin besar makin responsif)
+GUNAKAN_SENSOR_LENGAN_Z = True   # aktifkan sensor pose 1 lengan KHUSUS untuk verifikasi huruf Z
 
 # ---------- Penstabil prediksi ----------
 JUMLAH_FRAME_VOTING = 8       # N prediksi terakhir untuk voting
@@ -46,6 +48,9 @@ DETIK_JEDA_HURUF_SAMA = 1.0   # jeda/perubahan sebelum huruf sama boleh masuk la
 AMBANG_OOD_1_TANGAN = 0.23    # jarak RMS 3D maks untuk huruf 1 tangan
 AMBANG_OOD_2_TANGAN = 0.27    # jarak RMS 3D maks untuk huruf 2 tangan
 MARGIN_PROBABILITAS_MIN = 0.15  # selisih minimal antara top-1 dan top-2 agar tidak ragu-ragu
+# Pengaman kontak antar-tangan untuk huruf 2-tangan (rasio terhadap ukuran rata-rata tangan)
+TOLERANSI_CELAH_2_TANGAN = 0.14       # toleransi celah terdekat antar 2 tangan di atas p95 kelas
+TOLERANSI_PERGELANGAN_2_TANGAN = 0.45  # toleransi jarak pergelangan kiri-kanan di atas p95 kelas
 
 # ---------- Ekstraksi dari dataset gambar ----------
 EKSTENSI_GAMBAR = (".jpg", ".jpeg", ".png", ".bmp")

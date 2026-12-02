@@ -203,6 +203,55 @@ def rasio_kelurusan_jari(vektor_127):
     return hasil
 
 
+def hitung_jarak_antar_tangan(vektor_127):
+    """Hitung (celah_terdekat_rel, jarak_pergelangan_rel) untuk pose 2 tangan.
+
+    Kedua jarak dibagi ukuran rata-rata tangan (2D xy) sehingga 100% kebal terhadap
+    perubahan jarak kamera (dekat/jauh). Kembalikan (0.0, 0.0) jika hanya 1 tangan.
+    """
+    v = np.asarray(vektor_127, dtype=np.float32)
+    if round(float(v[-1])) < 2:
+        return 0.0, 0.0
+
+    h1 = v[:UKURAN_TANGAN].reshape(TITIK_PER_TANGAN, 3)[:, :2]
+    h2 = v[UKURAN_TANGAN : 2 * UKURAN_TANGAN].reshape(TITIK_PER_TANGAN, 3)[:, :2]
+
+    ukuran1 = float(np.linalg.norm(h1 - h1[0:1], axis=1).max())
+    ukuran2 = float(np.linalg.norm(h2 - h2[0:1], axis=1).max())
+    ukuran_rata = 0.5 * (ukuran1 + ukuran2)
+    if ukuran_rata < 1e-5:
+        return 0.0, 0.0
+
+    # Matriks jarak 21x21 antar semua titik tangan 1 dan tangan 2 (hanya ~0.04 ms)
+    selisih = h1[:, None, :] - h2[None, :, :]
+    jarak_mat = np.linalg.norm(selisih, axis=2)
+    celah_min = float(jarak_mat.min()) / ukuran_rata
+    jarak_pergelangan = float(jarak_mat[0, 0]) / ukuran_rata
+    return celah_min, jarak_pergelangan
+
+
+def jempol_terbuka_untuk_L(vektor_127):
+    """Cek apakah ibu jari menjulur keluar (huruf L) bukan melipat ke dalam (angka 1).
+
+    Invarian terhadap jarak kamera dan tangan kiri/kanan:
+    - Pada L asli: ujung jempol (lm4) menjauh dari pangkal kelingking (lm17) dibanding
+      sendi jempol (lm2), sehingga rasio d(4,17)/d(2,17) >= 1.25 dan d(4,9)/skala >= 0.32.
+    - Pada angka 1: jempol melipat ke dalam telapak, rasio d(4,17)/d(2,17) ~ 0.45-0.74.
+    """
+    v = np.asarray(vektor_127, dtype=np.float32)
+    pts = v[:UKURAN_TANGAN].reshape(TITIK_PER_TANGAN, 3)[:, :2]
+    skala = float(np.linalg.norm(pts - pts[0:1], axis=1).max())
+    if skala < 1e-5:
+        return False
+
+    d_ujung_kelingking = float(np.linalg.norm(pts[4] - pts[17]))
+    d_sendi_kelingking = float(np.linalg.norm(pts[2] - pts[17])) + 1e-5
+    rasio_keluar = d_ujung_kelingking / d_sendi_kelingking
+
+    d_ujung_tengah = float(np.linalg.norm(pts[4] - pts[9])) / skala
+    return rasio_keluar >= 1.15 and d_ujung_tengah >= 0.30
+
+
 def normalisasi_ulang_matriks(matriks_fitur):
     """Samakan normalisasi 3D untuk semua baris fitur (N, 127).
 
@@ -341,6 +390,10 @@ def prediksi_huruf_terkalibrasi(model, vektor, profil_kelas=None):
                 p1 = min(1.0, p_m + p_n)
                 p2 = float(peluang[urutan[2]]) if len(urutan) > 2 else 0.0
 
+    # 1c. Verifikasi ibu jari khusus huruf L (mencegah gestur angka 1 terbaca sebagai L)
+    if jumlah_tangan == 1 and label1 == "L" and not jempol_terbuka_untuk_L(v):
+        return None, 0.0
+
     # 2. Gerbang jarak geometris (OOD): cek kedekatan pose terhadap prototipe kelas terpilih
     if profil_kelas and label1 in profil_kelas:
         bank = profil_kelas[label1].get("bank", {})
@@ -363,6 +416,23 @@ def prediksi_huruf_terkalibrasi(model, vektor, profil_kelas=None):
             # Pose terlalu jauh dari bentuk asli huruf -> anggap pose netral/tidak dikenal
             if jarak_rms > ambang_kelas:
                 return None, 0.0
+
+            # 2b. Pengaman kontak antar-tangan untuk huruf 2-tangan (mencegah Q/W/dll terbaca saat tangan berjauhan)
+            if jumlah_tangan == 2 and "celah_p95" in info_bank:
+                celah_rel, perg_rel = hitung_jarak_antar_tangan(v)
+                tol_celah = float(getattr(config, "TOLERANSI_CELAH_2_TANGAN", 0.14))
+                tol_perg = float(getattr(config, "TOLERANSI_PERGELANGAN_2_TANGAN", 0.45))
+                batas_celah = float(info_bank["celah_p95"]) + tol_celah
+                batas_perg = float(info_bank.get("pergelangan_p95", 2.0)) + tol_perg
+
+                if celah_rel > batas_celah or perg_rel > batas_perg:
+                    return None, 0.0
+
+                # Penalti halus bila celah mulai menjauh mendekati batas
+                mulai_penalti = batas_celah * 0.78
+                if celah_rel > mulai_penalti:
+                    rasio_c = (celah_rel - mulai_penalti) / max(batas_celah - mulai_penalti, 1e-6)
+                    p1 *= max(0.0, 1.0 - 0.45 * rasio_c)
 
             # Penalti halus bila mulai mendekati tepi distribusi kelas
             batas_mulai = ambang_kelas * 0.72

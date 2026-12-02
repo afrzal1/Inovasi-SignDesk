@@ -26,6 +26,7 @@ import cv2
 import joblib
 import numpy as np
 
+import arm_z_sensor
 import config
 import features
 from stabilizer import PenstabilPrediksi
@@ -136,6 +137,7 @@ def main():
     kamera.set(cv2.CAP_PROP_FPS, getattr(config, "TARGET_FPS_KAMERA", 30))
 
     detektor = features.buat_detektor(gambar_statis=False)
+    sensor_z = arm_z_sensor.SensorLenganZ(gambar_statis=False)
     penstabil = PenstabilPrediksi()
     landmark_halus = []
 
@@ -148,22 +150,31 @@ def main():
                 print("Gagal membaca frame dari kamera.")
                 break
 
-            frame = features.siapkan_frame_untuk_deteksi(frame)
-            vektor, landmark = features.ekstrak_fitur_dan_landmark(frame, detektor)
+            frame_deteksi = features.siapkan_frame_untuk_deteksi(frame)
+            vektor, landmark = features.ekstrak_fitur_dan_landmark(frame_deteksi, detektor)
             landmark_halus = features.haluskan_landmark(landmark, landmark_halus)
 
-            cermin_tampilan = config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN
-            if cermin_tampilan:
-                frame = cv2.flip(frame, 1)
-            gambar_landmark(frame, landmark_halus, cermin_x=cermin_tampilan)
-
             huruf_mentah, keyakinan = prediksi_satu_frame(model, vektor, profil_kelas=profil_kelas)
+            huruf_mentah, keyakinan, titik_lengan_z = sensor_z.periksa_huruf_z(
+                frame_deteksi, landmark, huruf_mentah, keyakinan
+            )
             status_stabil = penstabil.perbarui(huruf_mentah, keyakinan)
 
+            cermin_tampilan = config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN
+            frame_tampil = cv2.flip(frame_deteksi, 1) if cermin_tampilan else frame_deteksi.copy()
+            gambar_landmark(frame_tampil, landmark_halus, cermin_x=cermin_tampilan)
+            if titik_lengan_z:
+                arm_z_sensor.gambar_skeleton_lengan_z(frame_tampil, titik_lengan_z, cermin_x=cermin_tampilan)
+
             gambar_antarmuka(
-                frame, huruf_mentah, keyakinan, status_stabil, nama_model, ada_tangan=(vektor is not None)
+                frame_tampil,
+                huruf_mentah,
+                keyakinan,
+                status_stabil,
+                nama_model,
+                ada_tangan=(vektor is not None) or (titik_lengan_z is not None),
             )
-            cv2.imshow("SignDesk - Demo Real-Time BISINDO", frame)
+            cv2.imshow("SignDesk - Demo Real-Time BISINDO", frame_tampil)
 
             tombol = cv2.waitKey(1) & 0xFF
             if tombol in (ord("q"), ord("Q"), 27):  # Q atau ESC
@@ -177,6 +188,7 @@ def main():
     finally:
         kamera.release()
         detektor.close()
+        sensor_z.close()
         cv2.destroyAllWindows()
         print(f"Teks akhir: '{penstabil.teks}'")
 
