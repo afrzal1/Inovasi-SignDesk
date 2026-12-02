@@ -26,18 +26,26 @@ HURUF_EKSPERIMENTAL = ["J", "Z"]  # kemungkinan bergerak; di MVP dianggap pose s
 INDEKS_KAMERA = 0        # coba 1 atau 2 jika kamera tidak terbuka
 LEBAR_KAMERA = 640
 TINGGI_KAMERA = 480
+TARGET_FPS_KAMERA = 30   # target FPS kamera agar tampilan video lebih halus
 CERMINKAN_KAMERA = True  # tampilan mirror agar natural bagi pengguna
 
 # ---------- MediaPipe ----------
 MAKS_TANGAN = 2
-MIN_KEYAKINAN_DETEKSI = 0.5
-MIN_KEYAKINAN_TRACKING = 0.5
+MIN_KEYAKINAN_DETEKSI = 0.55
+MIN_KEYAKINAN_TRACKING = 0.60
+SMOOTHING_LANDMARK_ALPHA = 0.78  # penghalusan visual titik skeleton (0-1, makin besar makin responsif)
 
 # ---------- Penstabil prediksi ----------
-JUMLAH_FRAME_VOTING = 10      # N prediksi terakhir untuk voting
-AMBANG_KEYAKINAN = 0.7        # di bawah ini prediksi diabaikan
+JUMLAH_FRAME_VOTING = 8       # N prediksi terakhir untuk voting
+AMBANG_KEYAKINAN = 0.70       # di bawah ini prediksi diabaikan
 DETIK_STABIL = 1.0            # huruf harus stabil selama ini sebelum masuk teks
 DETIK_JEDA_HURUF_SAMA = 1.0   # jeda/perubahan sebelum huruf sama boleh masuk lagi
+
+# ---------- Penyaring Pose Non-Isyarat (OOD / Gerbang Geometri) ----------
+# Menolak pose netral/asing (mis. telapak terbuka '5') agar tidak dipaksa jadi huruf Q/O/L
+AMBANG_OOD_1_TANGAN = 0.23    # jarak RMS 3D maks untuk huruf 1 tangan
+AMBANG_OOD_2_TANGAN = 0.27    # jarak RMS 3D maks untuk huruf 2 tangan
+MARGIN_PROBABILITAS_MIN = 0.15  # selisih minimal antara top-1 dan top-2 agar tidak ragu-ragu
 
 # ---------- Ekstraksi dari dataset gambar ----------
 EKSTENSI_GAMBAR = (".jpg", ".jpeg", ".png", ".bmp")

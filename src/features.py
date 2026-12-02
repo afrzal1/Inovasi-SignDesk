@@ -134,6 +134,251 @@ def cerminkan_fitur(matriks_fitur):
     return hasil
 
 
+def augmentasi_rotasi_jitter(matriks_fitur, label, seed=42):
+    """Perkaya data latih dengan variasi rotasi 2D ringan & noise landmark (simulasi kamera jauh).
+
+    Membantu model lebih tahan terhadap sedikit kemiringan pergelangan serta
+    ketidakpresisian titik landmark saat posisi tangan lebih jauh dari kamera.
+    """
+    X = np.asarray(matriks_fitur, dtype=np.float32)
+    y = np.asarray(label)
+    rng = np.random.default_rng(seed)
+
+    daftar_X = [X]
+    daftar_y = [y]
+
+    # Dua tingkat variasi ringan: miring ±7° + jitter 0.012, dan miring ±10° + jitter 0.020
+    for sudut_maks, sigma_noise in ((0.12, 0.012), (0.18, 0.020)):
+        X_aug = X.copy()
+        sudut = rng.uniform(-sudut_maks, sudut_maks, size=len(X))
+        cos_a = np.cos(sudut).astype(np.float32)
+        sin_a = np.sin(sudut).astype(np.float32)
+
+        for i in range(len(X_aug)):
+            nh = 2 if X_aug[i, -1] > 1.5 else 1
+            dim = nh * UKURAN_TANGAN
+            pts = X_aug[i, :dim].reshape(-1, 3)
+
+            x_lama = pts[:, 0].copy()
+            y_lama = pts[:, 1].copy()
+            pts[:, 0] = x_lama * cos_a[i] - y_lama * sin_a[i]
+            pts[:, 1] = x_lama * sin_a[i] + y_lama * cos_a[i]
+
+            pts += rng.normal(0.0, sigma_noise, size=pts.shape).astype(np.float32)
+            pts -= pts.mean(axis=0)
+            skala = float(np.linalg.norm(pts, axis=1).max())
+            if skala > 1e-9:
+                pts /= skala
+
+            X_aug[i, :dim] = pts.flatten()
+            if nh == 1:
+                X_aug[i, UKURAN_TANGAN : 2 * UKURAN_TANGAN] = 0.0
+            X_aug[i, -1] = float(nh)
+
+        daftar_X.append(X_aug)
+        daftar_y.append(y)
+
+    return np.vstack(daftar_X), np.concatenate(daftar_y)
+
+
+_INDEKS_UJUNG_JARI = (4, 8, 12, 16, 20)  # ibu jari, telunjuk, tengah, manis, kelingking
+_INDEKS_SENDI_PIP = (3, 6, 10, 14, 18)
+
+
+def rasio_kelurusan_jari(vektor_127):
+    """Hitung rasio kelurusan 5 jari (jarak ujung/sendi PIP ke pergelangan) untuk tiap tangan.
+
+    Nilai > ~1.1 berarti jari lurus; < ~0.9 berarti jari tertekuk.
+    Invarian terhadap jarak kamera dan tidak bergantung pada tangan kiri/kanan.
+    """
+    v = np.asarray(vektor_127, dtype=np.float32)
+    jumlah_tangan = 2 if round(float(v[-1])) >= 2 else 1
+    hasil = []
+    for h in range(jumlah_tangan):
+        pts = v[h * UKURAN_TANGAN : (h + 1) * UKURAN_TANGAN].reshape(TITIK_PER_TANGAN, 3)
+        pergelangan = pts[0]
+        d_ujung = np.linalg.norm(pts[list(_INDEKS_UJUNG_JARI)] - pergelangan, axis=1)
+        d_pip = np.linalg.norm(pts[list(_INDEKS_SENDI_PIP)] - pergelangan, axis=1)
+        hasil.append(d_ujung / (d_pip + 1e-5))
+    return hasil
+
+
+def normalisasi_ulang_matriks(matriks_fitur):
+    """Samakan normalisasi 3D untuk semua baris fitur (N, 127).
+
+    Berguna agar CSV lama (yang mungkin dinormalisasi 2D) dan rekaman baru (3D)
+    berada pada skala yang 100% seragam dengan ekstraksi real-time.
+    """
+    hasil = np.array(matriks_fitur, dtype=np.float32, copy=True)
+    for i in range(len(hasil)):
+        jumlah_tangan = 2 if hasil[i, -1] > 1.5 else 1
+        dim = jumlah_tangan * UKURAN_TANGAN
+        titik = hasil[i, :dim].reshape(-1, 3)
+        titik = titik - titik.mean(axis=0)
+        skala = float(np.linalg.norm(titik, axis=1).max())
+        if skala > 1e-9:
+            titik = titik / skala
+        hasil[i, :dim] = titik.flatten()
+        if jumlah_tangan == 1:
+            hasil[i, UKURAN_TANGAN : 2 * UKURAN_TANGAN] = 0.0
+        hasil[i, -1] = float(jumlah_tangan)
+    return hasil
+
+
+# Pasangan koneksi tulang tangan (21 landmark MediaPipe) untuk overlay skeleton
+KONEKSI_TANGAN = (
+    (0, 1), (1, 2), (2, 3), (3, 4),          # ibu jari
+    (0, 5), (5, 6), (6, 7), (7, 8),          # telunjuk
+    (5, 9), (9, 10), (10, 11), (11, 12),     # jari tengah
+    (9, 13), (13, 14), (14, 15), (15, 16),   # jari manis
+    (13, 17), (17, 18), (18, 19), (19, 20),  # kelingking
+    (0, 17),                                  # telapak
+)
+
+
+def haluskan_landmark(landmark_baru, landmark_lama, alpha=None):
+    """Haluskan pergerakan titik landmark antar frame dengan EMA agar tidak gemetar."""
+    if not landmark_baru:
+        return []
+    if alpha is None:
+        alpha = float(getattr(config, "SMOOTHING_LANDMARK_ALPHA", 0.60))
+    baru_terurut = [np.asarray(t, dtype=np.float64) for t in urutkan_tangan(landmark_baru)]
+    if not landmark_lama or len(landmark_lama) != len(baru_terurut):
+        return baru_terurut
+    hasil = []
+    for t_baru, t_lama in zip(baru_terurut, landmark_lama):
+        # Jika tangan berpindah jauh secara tiba-tiba, ikuti langsung agar tidak terasa lag
+        pergeseran = float(np.mean(np.abs(t_baru[:, :2] - t_lama[:, :2])))
+        if pergeseran > 0.12:
+            hasil.append(t_baru)
+        else:
+            hasil.append(alpha * t_baru + (1.0 - alpha) * t_lama)
+    return hasil
+
+
+def gambar_skeleton_tangan(gambar_bgr, daftar_tangan, cermin_x=False):
+    """Gambar garis tulang dan titik sendi tangan secara ringan dan jelas."""
+    if not daftar_tangan:
+        return
+    import cv2
+
+    tinggi, lebar = gambar_bgr.shape[:2]
+    for tangan in daftar_tangan:
+        koordinat = []
+        for x, y, _ in tangan:
+            px = int((1.0 - x) * lebar) if cermin_x else int(x * lebar)
+            py = int(y * tinggi)
+            koordinat.append((px, py))
+
+        for a, b in KONEKSI_TANGAN:
+            cv2.line(gambar_bgr, koordinat[a], koordinat[b], (0, 220, 110), 2, cv2.LINE_AA)
+        for idx, (px, py) in enumerate(koordinat):
+            warna = (0, 255, 255) if idx in (4, 8, 12, 16, 20) else (0, 255, 100)
+            radius = 4 if idx in (0, 4, 8, 12, 16, 20) else 3
+            cv2.circle(gambar_bgr, (px, py), radius, warna, -1, cv2.LINE_AA)
+
+
+def prediksi_huruf_terkalibrasi(model, vektor, profil_kelas=None):
+    """Prediksi huruf dari vektor 127 angka dengan pengaman jumlah tangan & filter OOD.
+
+    Menolak pose netral/bukan-isyarat (contoh: telapak terbuka seperti angka 5)
+    agar tidak dipaksa menjadi huruf yang mirip (seperti Q/O/L).
+
+    Kembalikan tuple: (huruf_atau_None, keyakinan_0_1)
+    """
+    if model is None or vektor is None:
+        return None, 0.0
+
+    v = np.asarray(vektor, dtype=np.float32)
+    jumlah_tangan = 2 if round(float(v[-1])) >= 2 else 1
+    X = v.reshape(1, -1)
+
+    if not hasattr(model, "predict_proba"):
+        return str(model.predict(X)[0]), 1.0
+
+    peluang = np.asarray(model.predict_proba(X)[0], dtype=np.float32).copy()
+    daftar_kelas = [str(c) for c in model.classes_]
+
+    # 1. Pengaman jumlah tangan: pose 1 tangan tidak boleh ditebak sebagai huruf 2 tangan (dan sebaliknya)
+    if profil_kelas:
+        mask = np.array(
+            [
+                1.0 if (k in profil_kelas and jumlah_tangan in profil_kelas[k].get("tangan_valid", ())) else 0.0
+                for k in daftar_kelas
+            ],
+            dtype=np.float32,
+        )
+        peluang *= mask
+        total = float(peluang.sum())
+        if total <= 1e-6:
+            return None, 0.0
+        peluang /= total
+
+    urutan = np.argsort(peluang)[::-1]
+    idx1 = int(urutan[0])
+    p1 = float(peluang[idx1])
+    p2 = float(peluang[urutan[1]]) if len(urutan) > 1 else 0.0
+    label1 = daftar_kelas[idx1]
+
+    # 1b. Verifikasi simetris khusus huruf 2-tangan M vs N (tahan jarak jauh & telapak kiri/kanan):
+    #     Pada BISINDO M (3 jari lurus di atas telapak) kedua tangan punya jari manis lurus (rasio > 1.08),
+    #     sedangkan pada N (2 jari lurus) salah satu tangan menekuk jari manisnya (rasio < 0.92).
+    if jumlah_tangan == 2 and label1 in ("M", "N") and "M" in daftar_kelas and "N" in daftar_kelas:
+        rasio_tangan = rasio_kelurusan_jari(v)
+        if len(rasio_tangan) == 2:
+            # Indeks 3 = jari manis (ring finger)
+            kelurusan_manis_min = float(min(rasio_tangan[0][3], rasio_tangan[1][3]))
+            idx_m = daftar_kelas.index("M")
+            idx_n = daftar_kelas.index("N")
+            p_m = float(peluang[idx_m])
+            p_n = float(peluang[idx_n])
+            if label1 == "N" and kelurusan_manis_min >= 1.08 and p_m >= 0.02:
+                label1 = "M"
+                p1 = min(1.0, p_m + p_n)
+                p2 = float(peluang[urutan[2]]) if len(urutan) > 2 else 0.0
+            elif label1 == "M" and kelurusan_manis_min <= 0.92 and p_n >= 0.02:
+                label1 = "N"
+                p1 = min(1.0, p_m + p_n)
+                p2 = float(peluang[urutan[2]]) if len(urutan) > 2 else 0.0
+
+    # 2. Gerbang jarak geometris (OOD): cek kedekatan pose terhadap prototipe kelas terpilih
+    if profil_kelas and label1 in profil_kelas:
+        bank = profil_kelas[label1].get("bank", {})
+        info_bank = bank.get(jumlah_tangan)
+        if info_bank is not None:
+            prototipe = info_bank["prototipe"]
+            dim = jumlah_tangan * UKURAN_TANGAN
+            n_titik = jumlah_tangan * TITIK_PER_TANGAN
+            selisih = prototipe - v[:dim][None, :]
+            jarak_rms = float(np.min(np.sqrt(np.sum(selisih * selisih, axis=1) / n_titik)))
+
+            ambang_dasar = float(
+                getattr(config, "AMBANG_OOD_2_TANGAN", 0.27)
+                if jumlah_tangan == 2
+                else getattr(config, "AMBANG_OOD_1_TANGAN", 0.23)
+            )
+            radius_p95 = float(info_bank.get("radius_p95", ambang_dasar))
+            ambang_kelas = min(ambang_dasar + 0.05, max(ambang_dasar, radius_p95 + 0.06))
+
+            # Pose terlalu jauh dari bentuk asli huruf -> anggap pose netral/tidak dikenal
+            if jarak_rms > ambang_kelas:
+                return None, 0.0
+
+            # Penalti halus bila mulai mendekati tepi distribusi kelas
+            batas_mulai = ambang_kelas * 0.72
+            if jarak_rms > batas_mulai:
+                rasio = (jarak_rms - batas_mulai) / max(ambang_kelas - batas_mulai, 1e-6)
+                p1 *= max(0.0, 1.0 - 0.55 * rasio)
+
+    # 3. Pengaman margin: jika top-1 dan top-2 terlalu berdekatan, turunkan skor keyakinan
+    margin_min = float(getattr(config, "MARGIN_PROBABILITAS_MIN", 0.15))
+    margin = p1 - p2
+    if margin < margin_min:
+        p1 *= 0.45 + 0.55 * (max(0.0, margin) / max(margin_min, 1e-6))
+
+    return label1, float(max(0.0, min(1.0, p1)))
+
+
 # ----------------------------------------------------------------------
 # Bagian 2: MediaPipe (mendukung mp.solutions dan MediaPipe Tasks 1.x)
 # ----------------------------------------------------------------------

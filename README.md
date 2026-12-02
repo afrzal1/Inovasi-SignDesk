@@ -53,16 +53,19 @@ Webcam
 [2] Ekstraksi fitur — normalisasi posisi & skala, urutkan tangan, padding jika 1 tangan
   │  (vektor fitur ±127 angka)
   ▼
-[3] Klasifikasi — model ML (Random Forest / MLP) → huruf + skor keyakinan
+[3] Klasifikasi — model ML (Random Forest / MLP) + pengaman jumlah tangan,
+                  gerbang jarak geometri (OOD) untuk menolak pose netral/asing,
+                  serta verifikasi kelurusan jari (M vs N) → huruf + skor keyakinan
   │
   ▼
-[4] Penstabil — voting beberapa frame terakhir + ambang keyakinan + tahan ±1 detik
+[4] Penstabil — voting beberapa frame terakhir (8 frame) + ambang keyakinan + tahan ±1 detik
   │  (huruf terkonfirmasi)
   ▼
 [5] Penyusun teks — tambah huruf, Spasi, Hapus, Reset
   │
   ▼
-[6] Antarmuka — tampilan Pengunjung / Petugas (Streamlit)
+[6] Antarmuka — tampilan Pengunjung / Petugas (Streamlit, inferensi non-blocking
+                di background thread + Mode Lokal Cepat MJPEG / cadangan WebRTC)
 ```
 
 ### 3.2 Alur Teks → Isyarat (versi MVP)
@@ -100,12 +103,14 @@ Sumber data B: rekaman sendiri (webcam) ──► collect_data.py ────�
 2. **Urutkan tangan berdasarkan posisi x pergelangan tangan** (kiri ke kanan di layar), **bukan berdasarkan label "Left/Right"** dari MediaPipe. Label itu bisa tertukar saat gambar dicerminkan.
 3. **Normalisasi bersama** untuk semua titik: kurangi titik pusat, lalu bagi dengan skala (jarak maksimum). Normalisasi bersama menjaga hubungan posisi antar dua tangan, yang penting untuk huruf dua tangan.
 4. Jika hanya 1 tangan: isi slot tangan kedua dengan nol dan tambahkan fitur penanda jumlah tangan.
-5. Gunakan **fungsi ekstraksi yang sama persis** untuk pelatihan dan real-time. Perbedaan kecil antar keduanya adalah sumber bug paling umum ("akurat saat training, ngawur saat dipakai").
+5. Gunakan **fungsi ekstraksi yang sama persis** untuk pelatihan dan real-time, disertai **penyeragaman normalisasi 3D** dan deduplikasi data lintas CSV agar fitur training dan kamera live 100% konsisten. Perbedaan kecil antar keduanya adalah sumber bug paling umum ("akurat saat training, ngawur saat dipakai").
+6. Pada pelatihan (`src/train.py`), data diperkaya dengan **augmentasi cermin horizontal** serta **augmentasi rotasi sudut ringan & *jitter* landmark** (agar lebih tahan variasi jarak dan kemiringan kamera), lalu dibangun **profil prototipe per kelas** untuk gerbang OOD (menolak pose netral seperti telapak terbuka angka 5) dan **pengaman jumlah tangan** (1 tangan vs 2 tangan).
+7. Khusus huruf 2-tangan yang hanya berbeda 1 jari (`M` vs `N`), diterapkan **verifikasi simetris rasio kelurusan jari manis** agar tetap akurat meski telapak kiri/kanan ditukar atau posisi kamera agak jauh.
 
 ### 3.6 Penstabil prediksi (supaya teks tidak "berantakan")
 
-- Simpan N prediksi terakhir (misalnya 10 frame), lalu ambil yang paling sering muncul.
-- Abaikan jika skor keyakinan di bawah ambang (misalnya 0.7).
+- Simpan N prediksi terakhir (default 8 frame), lalu ambil yang paling sering muncul.
+- Abaikan jika skor keyakinan di bawah ambang (default 0.7), selisih probabilitas top-1 dan top-2 terlalu tipis (margin < 0.15), atau pose ditolak gerbang OOD sebagai pose netral/bukan isyarat.
 - Huruf baru dimasukkan ke teks hanya jika **stabil sekitar 1 detik**, dan harus ada jeda (tangan turun/berubah) sebelum huruf yang sama bisa dimasukkan lagi.
 - Semua angka ini disimpan di `config.py` agar mudah diatur.
 
@@ -125,7 +130,7 @@ Sumber data B: rekaman sendiri (webcam) ──► collect_data.py ────�
 | Deteksi tangan | MediaPipe Hands | Gratis, cepat, berjalan di CPU |
 | Kamera/gambar | OpenCV | Standar untuk pengolahan video |
 | Model | scikit-learn (Random Forest, MLP) | Mudah, cepat dilatih, tanpa GPU |
-| Aplikasi | Streamlit + streamlit-webrtc | Antarmuka web dengan webcam tanpa menulis frontend |
+| Aplikasi | Streamlit + OpenCV MJPEG lokal (utama) & streamlit-webrtc (cadangan) | Antarmuka web dengan streaming kamera lokal berlatensi rendah (tanpa *round-trip* WebRTC) dan fallback WebRTC |
 | Data | pandas + CSV | Sederhana dan mudah diperiksa |
 | Visualisasi | matplotlib | Confusion matrix dan grafik |
 
@@ -149,17 +154,17 @@ signdesk/
 ├── assets/
 │   └── alfabet/               # gambar isyarat A–Z untuk Teks → Isyarat
 ├── src/
-│   ├── features.py            # ekstraksi & normalisasi landmark (dipakai bersama)
+│   ├── features.py            # ekstraksi, normalisasi 3D, skeleton, filter OOD & M/N (dipakai bersama)
 │   ├── collect_data.py        # rekam data sendiri lewat webcam
 │   ├── extract_from_images.py # landmark dari dataset gambar
-│   ├── train.py               # latih model
+│   ├── train.py               # latih model + augmentasi cermin/rotasi/jitter + profil OOD
 │   ├── evaluate.py            # evaluasi per penutur + confusion matrix
 │   ├── custom_dictionary.py   # kamus gestur kustom buatan pengguna
 │   ├── stabilizer.py          # penstabil prediksi
 │   ├── text_to_sign.py        # teks → urutan gambar isyarat
 │   └── realtime.py            # demo OpenCV sederhana
 ├── app/
-│   └── app.py                 # aplikasi Streamlit (Mode Loket)
+│   └── app.py                 # aplikasi Streamlit (Mode Loket + kamera MJPEG lokal/WebRTC)
 └── reports/                   # hasil evaluasi, grafik, catatan uji pengguna
 ```
 
@@ -189,7 +194,7 @@ python src/evaluate.py
 # 6. Coba real-time sederhana
 python src/realtime.py
 
-# 7. Jalankan aplikasi
+# 7. Jalankan aplikasi (pilih mode kamera "Lokal Cepat (MJPEG)" untuk delay rendah atau "WebRTC" sebagai cadangan)
 streamlit run app/app.py
 ```
 
@@ -274,7 +279,9 @@ Satu orang boleh memegang dua peran. Yang penting setiap peran punya penanggung 
 |---|---|
 | Model akurat di data uji tapi gagal di dunia nyata | Split per penutur, tambah data sendiri, uji di berbagai kondisi |
 | Label tangan kiri/kanan tertukar | Urutkan tangan berdasarkan posisi x (lihat 3.5) |
-| Fitur training dan real-time berbeda | Satu fungsi ekstraksi bersama di `features.py` |
+| Fitur training dan real-time berbeda | Satu fungsi ekstraksi bersama di `features.py` + normalisasi ulang 3D |
+| Pose netral (mis. telapak terbuka) atau huruf mirip (`M`/`N`) salah terbaca | Pengaman jumlah tangan, gerbang jarak geometri (OOD), verifikasi kelurusan jari `M`/`N`, dan augmentasi rotasi+jitter |
+| Kamera terasa laggy atau *delay* tinggi di browser | Inferensi MediaPipe non-blocking di *background thread* + Mode Kamera Lokal Cepat (MJPEG) dengan fallback WebRTC |
 | Huruf bergerak (J, Z) tidak terdeteksi | Tandai eksperimental, dokumentasikan, jadikan bahan Fase 2 |
 | Kesulitan mengakses komunitas Tuli | Mulai dari SLB atau organisasi disabilitas kampus sejak minggu 1 |
 | Versi pustaka bentrok antar anggota | Pin versi di `requirements.txt`, pakai virtual environment |

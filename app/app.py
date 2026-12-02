@@ -1,4 +1,4 @@
-﻿"""Aplikasi Streamlit SignDesk — Mode Loket Dua Sisi (Pengunjung & Petugas).
+"""Aplikasi Streamlit SignDesk — Mode Loket Dua Sisi (Pengunjung & Petugas).
 
 Fitur Utama:
 1. Sisi Pengunjung (Isyarat -> Teks):
@@ -23,6 +23,8 @@ Jalankan dari folder utama:
     streamlit run app/app.py
 """
 
+import atexit
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sys
 import threading
 import time
@@ -80,11 +82,121 @@ class StatusLoketBersama:
         self.rekam_pesan = ""
         self.rekam_status_pesan = ""
 
+        # Worker inferensi latar belakang (1 slot frame terbaru) agar video tetap mulus 30 FPS
+        self._kunci_antre = threading.Lock()
+        self._event_frame = threading.Event()
+        self._antre_frame = None
+        self._antre_model = None
+        self._antre_profil = None
+        self._worker_berjalan = False
+        self._landmark_terakhir = []
+        self._info_overlay_terakhir = dict(
+            huruf_tampil="-",
+            keyakinan=0.0,
+            progres=0.0,
+            teks="",
+            ada_tangan=False,
+            sumber="Alfabet",
+            status_rekam=None,
+        )
+        self._error_inferensi = ""
+
     def ambil_detektor(self):
         with self.kunci:
             if self.detektor is None:
                 self.detektor = features.buat_detektor(gambar_statis=False)
             return self.detektor
+
+    def kirim_frame_untuk_inferensi(self, img_bgr, model, profil_kelas=None):
+        """Serahkan frame terbaru ke thread inferensi tanpa memblokir aliran video."""
+        sekarang = time.monotonic()
+        with self.kunci:
+            self.waktu_frame_terakhir = sekarang
+
+        with self._kunci_antre:
+            # Selalu timpa dengan frame paling baru agar tidak pernah terjadi antrean/delay
+            self._antre_frame = img_bgr.copy()
+            self._antre_model = model
+            self._antre_profil = profil_kelas
+            if not self._worker_berjalan:
+                self._worker_berjalan = True
+                threading.Thread(
+                    target=self._loop_inferensi,
+                    name="SignDesk-InferenceWorker",
+                    daemon=True,
+                ).start()
+            self._event_frame.set()
+
+    def _loop_inferensi(self):
+        """Jalankan MediaPipe & klasifikasi di latar belakang agar FPS kamera tidak tersendat."""
+        while True:
+            self._event_frame.wait(timeout=0.5)
+            with self._kunci_antre:
+                frame_bgr = self._antre_frame
+                model = self._antre_model
+                profil_kelas = self._antre_profil
+                self._antre_frame = None
+                self._event_frame.clear()
+
+            if frame_bgr is None:
+                continue
+
+            try:
+                frame_deteksi = features.siapkan_frame_untuk_deteksi(frame_bgr)
+                detektor = self.ambil_detektor()
+                vektor, landmark = features.ekstrak_fitur_dan_landmark(frame_deteksi, detektor)
+                huruf_mentah, keyakinan, sumber = prediksi_gabungan(
+                    model,
+                    self.kamus,
+                    vektor,
+                    gunakan_kamus=self.kamus_aktif(),
+                    profil_kelas=profil_kelas,
+                )
+                info = self.perbarui_dari_frame(
+                    huruf_mentah,
+                    keyakinan,
+                    ada_tangan=(vektor is not None),
+                    vektor=vektor,
+                    sumber=sumber,
+                )
+                with self.kunci:
+                    self._landmark_terakhir = features.haluskan_landmark(
+                        landmark, self._landmark_terakhir
+                    )
+                    self._info_overlay_terakhir = info
+                    self._error_inferensi = ""
+            except Exception as exc:
+                with self.kunci:
+                    self._error_inferensi = str(exc)
+
+    def baca_overlay_terakhir(self):
+        """Ambil hasil deteksi & skeleton terbaru untuk langsung digambar di frame video."""
+        sekarang = time.monotonic()
+        with self.kunci:
+            info = dict(self._info_overlay_terakhir)
+            info["teks"] = self.penstabil.teks
+            if self.rekam_aktif:
+                if sekarang < self.rekam_mulai_waktu:
+                    info["status_rekam"] = {
+                        "aktif": True,
+                        "fase": "persiapan",
+                        "sisa_detik": max(0.0, self.rekam_mulai_waktu - sekarang),
+                        "arti": self.rekam_arti,
+                        "terkumpul": 0,
+                        "target": self.rekam_target_sampel,
+                    }
+                else:
+                    info["status_rekam"] = {
+                        "aktif": True,
+                        "fase": "rekam",
+                        "sisa_detik": 0.0,
+                        "arti": self.rekam_arti,
+                        "terkumpul": len(self.rekam_sampel),
+                        "target": self.rekam_target_sampel,
+                    }
+            else:
+                info["status_rekam"] = None
+            return list(self._landmark_terakhir), info, self._error_inferensi
 
     def atur_gunakan_kamus(self, aktif):
         with self.kunci:
@@ -272,6 +384,10 @@ class StatusLoketBersama:
             self.huruf_tampil = "-"
             self.keyakinan = 0.0
             self.progres = 0.0
+            self._info_overlay_terakhir["huruf_tampil"] = "-"
+            self._info_overlay_terakhir["keyakinan"] = 0.0
+            self._info_overlay_terakhir["progres"] = 0.0
+            self._info_overlay_terakhir["teks"] = ""
 
 
 @st.cache_resource
@@ -287,11 +403,256 @@ def muat_status_bersama():
     return status
 
 
+class ServerKameraMJPEG:
+    """Streaming kamera lokal via OpenCV + mini-server MJPEG (delay sangat rendah ~30-60 ms).
+
+    Menghindari proses encode/decode bolak-balik WebRTC di browser sambil tetap
+    mempertahankan seluruh antarmuka Streamlit (Mode Loket 2 arah & Kamus Kustom).
+    """
+
+    def __init__(self):
+        self._kunci = threading.Lock()
+        self._kondisi = threading.Condition()
+        self._berjalan = False
+        self._stop_event = threading.Event()
+        self._thread_kamera = None
+        self._jpeg_terakhir = None
+        self._urutan_frame = 0
+        self._token_sesi = 0
+        self._indeks_kamera = config.INDEKS_KAMERA
+        self._pesan_error = ""
+
+        # Bind ke port kosong lokal (127.0.0.1:0) agar tidak pernah bentrok port
+        induk = self
+
+        class _HandlerMJPEG(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return  # Diamkan log akses HTTP agar terminal tetap bersih
+
+            def do_GET(self):
+                if not self.path.startswith("/video_feed"):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+
+                self.send_response(200)
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("Connection", "close")
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.end_headers()
+
+                urutan_terkirim = -1
+                try:
+                    while True:
+                        with induk._kondisi:
+                            if not induk._berjalan:
+                                break
+                            if induk._urutan_frame == urutan_terkirim:
+                                induk._kondisi.wait(timeout=0.5)
+                            if not induk._berjalan:
+                                break
+                            jpeg = induk._jpeg_terakhir
+                            urutan_baru = induk._urutan_frame
+
+                        if jpeg is None or urutan_baru == urutan_terkirim:
+                            continue
+
+                        urutan_terkirim = urutan_baru
+                        header = (
+                            b"--frame\r\n"
+                            b"Content-Type: image/jpeg\r\n"
+                            + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                        )
+                        self.wfile.write(header)
+                        self.wfile.write(jpeg)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+
+        self._http_server = ThreadingHTTPServer(("127.0.0.1", 0), _HandlerMJPEG)
+        self._http_server.daemon_threads = True
+        self.port = int(self._http_server.server_address[1])
+        self._thread_http = threading.Thread(
+            target=self._http_server.serve_forever,
+            name="SignDesk-MJPEGServer",
+            daemon=True,
+        )
+        self._thread_http.start()
+        atexit.register(self.tutup_semua)
+
+    def aktif(self):
+        with self._kunci:
+            return self._berjalan
+
+    def pesan_error(self):
+        with self._kunci:
+            return self._pesan_error
+
+    def url_stream(self):
+        with self._kunci:
+            return f"http://127.0.0.1:{self.port}/video_feed?t={self._token_sesi}"
+
+    def _buka_kamera(self, indeks):
+        # Di Windows, DirectShow (CAP_DSHOW) membuka kamera jauh lebih cepat & buffer lebih rendah
+        if sys.platform.startswith("win") and hasattr(cv2, "CAP_DSHOW"):
+            cap = cv2.VideoCapture(indeks, cv2.CAP_DSHOW)
+            if cap is not None and cap.isOpened():
+                return cap
+            if cap is not None:
+                cap.release()
+        cap = cv2.VideoCapture(indeks)
+        return cap
+
+    def mulai(self, status_bersama, model, profil_kelas=None, indeks_kamera=None):
+        """Mulai capture kamera OpenCV dan tayangkan lewat stream MJPEG lokal."""
+        indeks = config.INDEKS_KAMERA if indeks_kamera is None else int(indeks_kamera)
+        with self._kunci:
+            if self._berjalan and self._indeks_kamera == indeks:
+                return True, ""
+
+        self.hentikan()
+
+        cap = self._buka_kamera(indeks)
+        if cap is None or not cap.isOpened():
+            if cap is not None:
+                cap.release()
+            err = (
+                f"Kamera indeks {indeks} tidak bisa dibuka. "
+                "Pastikan kamera tidak sedang dipakai aplikasi/tab lain, atau coba indeks kamera lain."
+            )
+            with self._kunci:
+                self._pesan_error = err
+            return False, err
+
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.LEBAR_KAMERA)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.TINGGI_KAMERA)
+        cap.set(cv2.CAP_PROP_FPS, getattr(config, "TARGET_FPS_KAMERA", 30))
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        with self._kunci:
+            self._stop_event.clear()
+            self._berjalan = True
+            self._indeks_kamera = indeks
+            self._token_sesi = int(time.time() * 1000)
+            self._pesan_error = ""
+
+        self._thread_kamera = threading.Thread(
+            target=self._loop_kamera,
+            args=(cap, status_bersama, model, profil_kelas),
+            name="SignDesk-LocalCameraLoop",
+            daemon=True,
+        )
+        self._thread_kamera.start()
+
+        # Tunggu sejenak hingga frame pertama siap agar <img> langsung tampil mulus
+        batas = time.monotonic() + 1.5
+        while time.monotonic() < batas:
+            with self._kondisi:
+                if self._jpeg_terakhir is not None or not self._berjalan:
+                    break
+            time.sleep(0.02)
+
+        return True, ""
+
+    def _loop_kamera(self, cap, status_bersama, model, profil_kelas):
+        param_jpeg = [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+        gagal_beruntun = 0
+        try:
+            while not self._stop_event.is_set():
+                ok, img = cap.read()
+                if not ok or img is None:
+                    gagal_beruntun += 1
+                    if gagal_beruntun >= 30:
+                        with self._kunci:
+                            self._pesan_error = "Koneksi kamera terputus saat membaca frame."
+                        break
+                    time.sleep(0.01)
+                    continue
+                gagal_beruntun = 0
+
+                tinggi, lebar = img.shape[:2]
+                if lebar > config.LEBAR_KAMERA:
+                    skala = config.LEBAR_KAMERA / float(lebar)
+                    img = cv2.resize(
+                        img,
+                        (config.LEBAR_KAMERA, int(round(tinggi * skala))),
+                        interpolation=cv2.INTER_LINEAR,
+                    )
+
+                # Inferensi berjalan di thread terpisah -> capture & stream tetap instan ~30 FPS
+                status_bersama.kirim_frame_untuk_inferensi(img, model, profil_kelas=profil_kelas)
+                landmark, info, error_inf = status_bersama.baca_overlay_terakhir()
+
+                if error_inf:
+                    if config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN:
+                        img = cv2.flip(img, 1)
+                    cv2.putText(
+                        img,
+                        f"Deteksi terganggu: {error_inf[:48]}",
+                        (14, 34),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (0, 120, 255),
+                        2,
+                    )
+                else:
+                    img = gambar_overlay_video(img, landmark, info)
+
+                berhasil_enc, buf = cv2.imencode(".jpg", img, param_jpeg)
+                if berhasil_enc:
+                    data_jpeg = buf.tobytes()
+                    with self._kondisi:
+                        self._jpeg_terakhir = data_jpeg
+                        self._urutan_frame += 1
+                        self._kondisi.notify_all()
+        finally:
+            cap.release()
+            with self._kunci:
+                self._berjalan = False
+            with self._kondisi:
+                self._jpeg_terakhir = None
+                self._kondisi.notify_all()
+
+    def hentikan(self):
+        """Hentikan kamera dan lepaskan perangkat webcam agar bisa dipakai aplikasi/mode lain."""
+        self._stop_event.set()
+        with self._kunci:
+            self._berjalan = False
+            t = self._thread_kamera
+            self._thread_kamera = None
+        with self._kondisi:
+            self._kondisi.notify_all()
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+        with self._kondisi:
+            self._jpeg_terakhir = None
+
+    def tutup_semua(self):
+        self.hentikan()
+        try:
+            self._http_server.shutdown()
+            self._http_server.server_close()
+        except Exception:
+            pass
+
+
+@st.cache_resource
+def muat_server_kamera_lokal():
+    """Buat satu instance ServerKameraMJPEG lokal yang bertahan lintas rerun Streamlit."""
+    return ServerKameraMJPEG()
+
+
 @st.cache_resource
 def muat_model_terlatih():
-    """Muat model dari models/model_terbaik.joblib. Kembalikan (model, nama_model, pesan_error)."""
+    """Muat model & profil OOD dari models/model_terbaik.joblib.
+
+    Kembalikan (model, nama_model, profil_kelas, pesan_error).
+    """
     if not config.MODEL_PATH.exists():
         return (
+            None,
             None,
             None,
             f"File model belum ditemukan di `{config.MODEL_PATH}`. "
@@ -299,24 +660,22 @@ def muat_model_terlatih():
         )
     try:
         paket = joblib.load(config.MODEL_PATH)
-        return paket["model"], paket.get("nama_model", "Model"), None
+        return (
+            paket["model"],
+            paket.get("nama_model", "Model"),
+            paket.get("profil_kelas"),
+            None,
+        )
     except Exception as error:
-        return None, None, f"Gagal memuat model: {error}. Coba jalankan ulang `python src/train.py`."
+        return None, None, None, f"Gagal memuat model: {error}. Coba jalankan ulang `python src/train.py`."
 
 
-def prediksi_huruf(model, vektor):
-    """Hitung (huruf, keyakinan) dari vektor fitur 127 angka."""
-    if model is None or vektor is None:
-        return None, 0.0
-    X = np.asarray(vektor, dtype=np.float32).reshape(1, -1)
-    if hasattr(model, "predict_proba"):
-        peluang = model.predict_proba(X)[0]
-        idx = int(np.argmax(peluang))
-        return str(model.classes_[idx]), float(peluang[idx])
-    return str(model.predict(X)[0]), 1.0
+def prediksi_huruf(model, vektor, profil_kelas=None):
+    """Hitung (huruf, keyakinan) dari vektor fitur 127 angka dengan filter OOD."""
+    return features.prediksi_huruf_terkalibrasi(model, vektor, profil_kelas=profil_kelas)
 
 
-def prediksi_gabungan(model, kamus, vektor, gunakan_kamus=True):
+def prediksi_gabungan(model, kamus, vektor, gunakan_kamus=True, profil_kelas=None):
     """Gabungkan prediksi Kamus Kustom (jika cocok) dan model alfabet A-Z."""
     if vektor is None:
         return None, 0.0, "Alfabet"
@@ -324,25 +683,26 @@ def prediksi_gabungan(model, kamus, vektor, gunakan_kamus=True):
         arti_kustom, skor_kustom = kamus.prediksi(vektor)
         if arti_kustom is not None:
             return arti_kustom, skor_kustom, "Kamus"
-    huruf, keyakinan = prediksi_huruf(model, vektor)
+    huruf, keyakinan = prediksi_huruf(model, vektor, profil_kelas=profil_kelas)
     return huruf, keyakinan, "Alfabet"
 
 
 def gambar_overlay_video(img, landmark, info):
-    """Gambar titik landmark, prediksi huruf/gestur, bar stabilisasi, dan teks di frame video."""
-    tinggi, lebar = img.shape[:2]
-    for tangan in landmark:
-        for x, y, _ in tangan:
-            cv2.circle(img, (int(x * lebar), int(y * tinggi)), 4, (0, 255, 0), -1)
-
-    if config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN:
+    """Gambar skeleton tangan, prediksi huruf/gestur, bar stabilisasi, dan teks secara ringan."""
+    cermin_tampilan = config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN
+    if cermin_tampilan:
         img = cv2.flip(img, 1)
 
-    # Latar bar atas & bawah agar tulisan mudah dibaca
-    lapisan = img.copy()
-    cv2.rectangle(lapisan, (0, 0), (lebar, 82), (20, 20, 20), -1)
-    cv2.rectangle(lapisan, (0, tinggi - 60), (lebar, tinggi), (20, 20, 20), -1)
-    cv2.addWeighted(lapisan, 0.72, img, 0.28, 0, img)
+    features.gambar_skeleton_tangan(img, landmark, cermin_x=cermin_tampilan)
+
+    tinggi, lebar = img.shape[:2]
+    # Gelapkan hanya pita bar atas & bawah (jauh lebih cepat daripada menyalin seluruh frame)
+    tinggi_atas = min(82, tinggi)
+    tinggi_bawah = min(60, tinggi)
+    img[:tinggi_atas] = (img[:tinggi_atas].astype(np.uint16) * 72 >> 8).astype(np.uint8)
+    img[tinggi - tinggi_bawah :] = (
+        img[tinggi - tinggi_bawah :].astype(np.uint16) * 72 >> 8
+    ).astype(np.uint8)
 
     status_rekam = info.get("status_rekam")
     if status_rekam and status_rekam.get("aktif"):
@@ -391,6 +751,10 @@ def gambar_overlay_video(img, landmark, info):
         if info.get("sumber") == "Kamus" and huruf != "-":
             huruf_singkat = huruf[:18] + (".." if len(huruf) > 18 else "")
             label_atas = f"Kamus: {huruf_singkat} ({persen}%)"
+            skala_font = 0.68
+        elif huruf == "-" and info.get("ada_tangan"):
+            label_atas = "Pose netral / bukan isyarat"
+            warna = (180, 200, 220)
             skala_font = 0.68
         else:
             label_atas = f"Huruf: {huruf} ({persen}%)"
@@ -512,7 +876,7 @@ def tampilkan_kamus_kustom(status_bersama):
         with st.container(border=True):
             st.markdown("**Tambah Gestur Baru ke Kamus**")
             st.caption(
-                "1) Pastikan kamera sudah menyala (**START**), 2) Ketik arti gestur, "
+                "1) Pastikan kamera sudah menyala (**Mulai Kamera** / **START**), 2) Ketik arti gestur, "
                 "3) Klik **Rekam & Simpan Gestur** lalu tunjukkan gestur tangan Anda."
             )
 
@@ -532,7 +896,7 @@ def tampilkan_kamus_kustom(status_bersama):
 
             if submit_rekam:
                 if not status_bersama.kamera_aktif():
-                    st.error("Kamera belum aktif. Klik tombol **START** pada kotak video di atas terlebih dahulu.")
+                    st.error("Kamera belum aktif. Klik tombol **Mulai Kamera** / **START** di atas terlebih dahulu.")
                 elif not arti_input.strip():
                     st.warning("Isi kolom **Arti gestur** terlebih dahulu.")
                 else:
@@ -635,7 +999,8 @@ def main():
     st.caption(INFO_PRIVASI)
 
     status_bersama = muat_status_bersama()
-    model, nama_model, pesan_error_model = muat_model_terlatih()
+    server_kamera = muat_server_kamera_lokal()
+    model, nama_model, profil_kelas, pesan_error_model = muat_model_terlatih()
 
     kol_pengunjung, kol_petugas = st.columns(2, gap="large")
 
@@ -653,72 +1018,127 @@ def main():
                 "Huruf **J** & **Z** bertanda *(eksperimental)*."
             )
 
-            def callback_frame(frame: av.VideoFrame) -> av.VideoFrame:
-                img = frame.to_ndarray(format="bgr24")
-                if not img.flags.writeable:
-                    img = img.copy()
-
-                # Batasi lebar frame maksimal agar pemrosesan real-time ringan dan tidak freeze
-                tinggi, lebar = img.shape[:2]
-                if lebar > config.LEBAR_KAMERA:
-                    skala = config.LEBAR_KAMERA / float(lebar)
-                    img = cv2.resize(
-                        img,
-                        (config.LEBAR_KAMERA, int(round(tinggi * skala))),
-                        interpolation=cv2.INTER_AREA,
-                    )
-
-                img = features.siapkan_frame_untuk_deteksi(img)
-                try:
-                    detektor = status_bersama.ambil_detektor()
-                    vektor, landmark = features.ekstrak_fitur_dan_landmark(img, detektor)
-                    huruf_mentah, keyakinan, sumber = prediksi_gabungan(
-                        model,
-                        status_bersama.kamus,
-                        vektor,
-                        gunakan_kamus=status_bersama.kamus_aktif(),
-                    )
-                    info = status_bersama.perbarui_dari_frame(
-                        huruf_mentah,
-                        keyakinan,
-                        ada_tangan=(vektor is not None),
-                        vektor=vektor,
-                        sumber=sumber,
-                    )
-                    img = gambar_overlay_video(img, landmark, info)
-                except Exception as exc:
-                    if config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN:
-                        img = cv2.flip(img, 1)
-                    cv2.putText(
-                        img,
-                        f"Deteksi terganggu: {str(exc)[:48]}",
-                        (14, 34),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55,
-                        (0, 120, 255),
-                        2,
-                    )
-                return av.VideoFrame.from_ndarray(img, format="bgr24")
-
-            webrtc_streamer(
-                key="signdesk-webcam",
-                mode=WebRtcMode.SENDRECV,
-                video_frame_callback=callback_frame,
-                media_stream_constraints={
-                    "video": {
-                        "width": {"ideal": config.LEBAR_KAMERA},
-                        "height": {"ideal": config.TINGGI_KAMERA},
-                        "frameRate": {"ideal": 24, "max": 30},
-                    },
-                    "audio": False,
-                },
-                video_html_attrs={"autoPlay": True, "controls": False, "muted": True},
-                async_processing=True,
+            mode_kamera = st.radio(
+                "Mode Kamera:",
+                options=["lokal_mjpeg", "webrtc"],
+                format_func=lambda m: (
+                    "⚡ Lokal Cepat (MJPEG — Delay Rendah)"
+                    if m == "lokal_mjpeg"
+                    else "🌐 WebRTC (Browser — Cadangan)"
+                ),
+                horizontal=True,
+                key="mode_kamera_signdesk",
             )
 
-            # Gunakan st.fragment(run_every=0.5) jika versi Streamlit mendukung agar teks otomatis terbarui
+            if mode_kamera == "lokal_mjpeg":
+                kol_btn, kol_idx = st.columns([3, 1])
+                with kol_idx:
+                    indeks_pilih = st.selectbox(
+                        "Kamera",
+                        options=[0, 1, 2],
+                        index=min(2, max(0, int(config.INDEKS_KAMERA))),
+                        label_visibility="collapsed",
+                        help="Pilih nomor kamera jika webcam utama bukan indeks 0",
+                    )
+                with kol_btn:
+                    sedang_aktif = server_kamera.aktif()
+                    if sedang_aktif:
+                        if st.button("⏹️ Hentikan Kamera", type="secondary", use_container_width=True):
+                            server_kamera.hentikan()
+                            st.rerun()
+                    else:
+                        if st.button("▶️ Mulai Kamera (Delay Rendah)", type="primary", use_container_width=True):
+                            ok, err = server_kamera.mulai(
+                                status_bersama,
+                                model,
+                                profil_kelas=profil_kelas,
+                                indeks_kamera=indeks_pilih,
+                            )
+                            if not ok and err:
+                                st.error(err)
+                            else:
+                                st.rerun()
+
+                if server_kamera.aktif():
+                    url_feed = server_kamera.url_stream()
+                    st.markdown(
+                        f"<img src='{url_feed}' alt='Kamera SignDesk' "
+                        f"style='width:100%; border-radius:10px; display:block; background:#111;' />",
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    err_lokal = server_kamera.pesan_error()
+                    if err_lokal:
+                        st.error(err_lokal)
+                    st.markdown(
+                        "<div style='border:1px dashed #666; border-radius:10px; padding:56px 16px; "
+                        "text-align:center; background:#15171c; color:#bbb;'>"
+                        "Kamera belum menyala.<br>"
+                        "<small>Klik tombol <b>▶️ Mulai Kamera (Delay Rendah)</b> di atas untuk memulai.</small>"
+                        "</div>",
+                        unsafe_allow_html=True,
+                    )
+            else:
+                # Lepaskan kamera OpenCV jika sebelumnya aktif di mode lokal agar tidak bentrok dengan WebRTC
+                if server_kamera.aktif():
+                    server_kamera.hentikan()
+
+                def callback_frame(frame: av.VideoFrame) -> av.VideoFrame:
+                    img = frame.to_ndarray(format="bgr24")
+                    if not img.flags.writeable:
+                        img = img.copy()
+
+                    # Batasi lebar frame maksimal agar pemrosesan ringan dan mulus
+                    tinggi, lebar = img.shape[:2]
+                    if lebar > config.LEBAR_KAMERA:
+                        skala = config.LEBAR_KAMERA / float(lebar)
+                        img = cv2.resize(
+                            img,
+                            (config.LEBAR_KAMERA, int(round(tinggi * skala))),
+                            interpolation=cv2.INTER_LINEAR,
+                        )
+
+                    # Kirim frame ke thread inferensi latar belakang (non-blocking -> video tetap 30 FPS)
+                    status_bersama.kirim_frame_untuk_inferensi(img, model, profil_kelas=profil_kelas)
+                    landmark, info, error_inf = status_bersama.baca_overlay_terakhir()
+
+                    if error_inf:
+                        if config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN:
+                            img = cv2.flip(img, 1)
+                        cv2.putText(
+                            img,
+                            f"Deteksi terganggu: {error_inf[:48]}",
+                            (14, 34),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.55,
+                            (0, 120, 255),
+                            2,
+                        )
+                    else:
+                        img = gambar_overlay_video(img, landmark, info)
+
+                    return av.VideoFrame.from_ndarray(img, format="bgr24")
+
+                target_fps = int(getattr(config, "TARGET_FPS_KAMERA", 30))
+                webrtc_streamer(
+                    key="signdesk-webcam",
+                    mode=WebRtcMode.SENDRECV,
+                    video_frame_callback=callback_frame,
+                    media_stream_constraints={
+                        "video": {
+                            "width": {"ideal": config.LEBAR_KAMERA},
+                            "height": {"ideal": config.TINGGI_KAMERA},
+                            "frameRate": {"ideal": target_fps, "max": 30},
+                        },
+                        "audio": False,
+                    },
+                    video_html_attrs={"autoPlay": True, "controls": False, "muted": True},
+                    async_processing=True,
+                )
+
+            # Gunakan st.fragment(run_every=0.3) agar panel teks & metrik responsif tanpa me-reload video
             if hasattr(st, "fragment"):
-                panel_otomatis = st.fragment(run_every=0.5)(tampilkan_panel_teks_pengunjung)
+                panel_otomatis = st.fragment(run_every=0.3)(tampilkan_panel_teks_pengunjung)
                 panel_otomatis(status_bersama)
             else:
                 if st.button("Segarkan Teks dari Kamera"):

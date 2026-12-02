@@ -34,59 +34,52 @@ TEKS_DISCLAIMER = "Alat bantu komunikasi dasar, bukan pengganti juru bahasa isya
 
 
 def muat_model():
-    """Muat model terlatih dari models/model_terbaik.joblib."""
+    """Muat model & profil OOD dari models/model_terbaik.joblib."""
     if not config.MODEL_PATH.exists():
         print(f"Model belum ditemukan di: {config.MODEL_PATH}")
         print("Jalankan dulu pelatihan model:  python src/train.py")
-        return None, None
+        return None, None, None
     try:
         paket = joblib.load(config.MODEL_PATH)
-        return paket["model"], paket["nama_model"]
+        return paket["model"], paket["nama_model"], paket.get("profil_kelas")
     except Exception as error:
         print(f"Gagal memuat model ({error}). Coba jalankan ulang: python src/train.py")
-        return None, None
+        return None, None, None
 
 
-def prediksi_satu_frame(model, vektor):
-    """Kembalikan (huruf_terbaik, skor_keyakinan) dari vektor fitur 127 angka."""
-    if vektor is None:
-        return None, 0.0
-    X = np.asarray(vektor, dtype=np.float32).reshape(1, -1)
-    if hasattr(model, "predict_proba"):
-        peluang = model.predict_proba(X)[0]
-        indeks = int(np.argmax(peluang))
-        return str(model.classes_[indeks]), float(peluang[indeks])
-    prediksi = str(model.predict(X)[0])
-    return prediksi, 1.0
+def prediksi_satu_frame(model, vektor, profil_kelas=None):
+    """Kembalikan (huruf_terbaik, skor_keyakinan) dari vektor fitur 127 angka dengan filter OOD."""
+    return features.prediksi_huruf_terkalibrasi(model, vektor, profil_kelas=profil_kelas)
 
 
-def gambar_landmark(frame, daftar_tangan):
-    """Gambar titik-titik landmark tangan di atas frame."""
-    tinggi, lebar = frame.shape[:2]
-    for tangan in daftar_tangan:
-        for x, y, _ in tangan:
-            cv2.circle(frame, (int(x * lebar), int(y * tinggi)), 4, (0, 255, 0), -1)
+def gambar_landmark(frame, daftar_tangan, cermin_x=False):
+    """Gambar skeleton dan titik-titik landmark tangan di atas frame."""
+    features.gambar_skeleton_tangan(frame, daftar_tangan, cermin_x=cermin_x)
 
 
-def gambar_antarmuka(frame, huruf_mentah, keyakinan, status_stabil, nama_model):
+def gambar_antarmuka(frame, huruf_mentah, keyakinan, status_stabil, nama_model, ada_tangan=False):
     """Gambar panel atas (prediksi & bar stabil) serta panel bawah (teks & kontrol)."""
     tinggi, lebar = frame.shape[:2]
 
-    # --- Panel Atas: latar gelap semi-transparan ---
-    lapisan = frame.copy()
-    cv2.rectangle(lapisan, (0, 0), (lebar, 95), (20, 20, 20), -1)
-    cv2.rectangle(lapisan, (0, tinggi - 105), (lebar, tinggi), (20, 20, 20), -1)
-    cv2.addWeighted(lapisan, 0.75, frame, 0.25, 0, frame)
+    # --- Panel Atas & Bawah: gelapkan ROI saja agar sangat ringan ---
+    t_atas = min(95, tinggi)
+    t_bawah = min(105, tinggi)
+    frame[:t_atas] = (frame[:t_atas].astype(np.uint16) * 64 >> 8).astype(np.uint8)
+    frame[tinggi - t_bawah :] = (frame[tinggi - t_bawah :].astype(np.uint16) * 64 >> 8).astype(np.uint8)
 
     huruf_tampil = status_stabil["huruf_stabil"] or (huruf_mentah if huruf_mentah else "-")
     persen = int(round(keyakinan * 100))
     warna_huruf = (0, 255, 0) if status_stabil["huruf_stabil"] else (0, 200, 255)
 
-    teks_prediksi = f"Huruf: {huruf_tampil}  ({persen}%)"
-    if huruf_tampil in config.HURUF_EKSPERIMENTAL:
-        teks_prediksi += " [eksperimental]"
+    if huruf_tampil == "-" and ada_tangan:
+        teks_prediksi = "Pose netral / bukan isyarat"
+        warna_huruf = (180, 200, 220)
+    else:
+        teks_prediksi = f"Huruf: {huruf_tampil}  ({persen}%)"
+        if huruf_tampil in config.HURUF_EKSPERIMENTAL:
+            teks_prediksi += " [eksperimental]"
     cv2.putText(frame, teks_prediksi, (15, 35),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.85, warna_huruf, 2)
+                cv2.FONT_HERSHEY_SIMPLEX, 0.8, warna_huruf, 2)
 
     cv2.putText(frame, f"Model: {nama_model}", (lebar - 210, 32),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1)
@@ -129,7 +122,7 @@ def gambar_antarmuka(frame, huruf_mentah, keyakinan, status_stabil, nama_model):
 
 
 def main():
-    model, nama_model = muat_model()
+    model, nama_model, profil_kelas = muat_model()
     if model is None:
         return
 
@@ -140,9 +133,11 @@ def main():
         return
     kamera.set(cv2.CAP_PROP_FRAME_WIDTH, config.LEBAR_KAMERA)
     kamera.set(cv2.CAP_PROP_FRAME_HEIGHT, config.TINGGI_KAMERA)
+    kamera.set(cv2.CAP_PROP_FPS, getattr(config, "TARGET_FPS_KAMERA", 30))
 
     detektor = features.buat_detektor(gambar_statis=False)
     penstabil = PenstabilPrediksi()
+    landmark_halus = []
 
     print("Demo real-time SignDesk berjalan.")
     print("Kontrol di jendela video: SPASI=spasi, BACKSPACE=hapus, R=reset, Q=keluar.")
@@ -155,15 +150,19 @@ def main():
 
             frame = features.siapkan_frame_untuk_deteksi(frame)
             vektor, landmark = features.ekstrak_fitur_dan_landmark(frame, detektor)
-            gambar_landmark(frame, landmark)
+            landmark_halus = features.haluskan_landmark(landmark, landmark_halus)
 
-            if config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN:
+            cermin_tampilan = config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN
+            if cermin_tampilan:
                 frame = cv2.flip(frame, 1)
+            gambar_landmark(frame, landmark_halus, cermin_x=cermin_tampilan)
 
-            huruf_mentah, keyakinan = prediksi_satu_frame(model, vektor)
+            huruf_mentah, keyakinan = prediksi_satu_frame(model, vektor, profil_kelas=profil_kelas)
             status_stabil = penstabil.perbarui(huruf_mentah, keyakinan)
 
-            gambar_antarmuka(frame, huruf_mentah, keyakinan, status_stabil, nama_model)
+            gambar_antarmuka(
+                frame, huruf_mentah, keyakinan, status_stabil, nama_model, ada_tangan=(vektor is not None)
+            )
             cv2.imshow("SignDesk - Demo Real-Time BISINDO", frame)
 
             tombol = cv2.waitKey(1) & 0xFF
