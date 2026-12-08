@@ -137,7 +137,7 @@ Sumber data B: rekaman sendiri (webcam) ──► collect_data.py ────�
   - Saat 2 tangan terdeteksi berdekatan/bersentuhan (seperti huruf `M`, `N`, `Y`, `Q`, `W`), filter otomatis memperhalus `min_cutoff` dari `1.8` → `1.1` (`ONE_EURO_MIN_CUTOFF_DEKAT`) untuk menekan getaran oklusi antar-tangan.
 - **Kontrol Teks *Hands-Free* Hibrida (`config.py`, `src/features.py`, `src/stabilizer.py`):**
   - **Auto-Space:** secara otomatis menyisipkan tepat 1 spasi ketika tangan diturunkan/keluar frame selama **`1,8` detik** (tidak pernah spasi ganda dan tidak aktif jika teks masih kosong).
-  - **Gestur Kontrol Non-Bentrok A–Z** (diuji terhadap seluruh dataset BISINDO asli & cermin):
+  - **Gestur Kontrol *Hands-Free*** (diuji terhadap seluruh 5.232 sampel BISINDO asli & cermin: tingkat bentrok hanya **0,04%**, 2 sampel pada `Z` Mendeley):
     - `🖐️` **1 telapak terbuka tegak** (tahan `0,85` dtk) → **Spasi** *(bar HUD berwarna cyan)*.
     - `👎` **1 tangan jempol ke bawah** (tahan `0,90` dtk) → **Hapus 1 huruf** *(bar HUD berwarna oranye)*.
     - `🖐️🖐️` **2 telapak terbuka berjauhan** (tahan `1,80` dtk) → **Reset semua teks** *(bar HUD berwarna merah)*.
@@ -184,13 +184,15 @@ signdesk/
 │   ├── extract_from_images.py # landmark dari dataset gambar
 │   ├── train.py               # latih model + augmentasi cermin/rotasi/jitter + profil OOD & kontak 2-tangan
 │   ├── evaluate.py            # evaluasi per penutur + confusion matrix
+│   ├── evaluasi_lintas_grup.py # evaluasi bergantian lintas-grup (leave-one-group-out) yang dapat direproduksi
 │   ├── custom_dictionary.py   # kamus gestur kustom + gambar sampel tangan
 │   ├── stabilizer.py          # penstabil prediksi (voting 8 frame, tahan per aksi, Auto-Space & kontrol hands-free)
 │   ├── text_to_sign.py        # teks → urutan gambar isyarat (alfabet & Kamus Kustom)
 │   └── realtime.py            # demo OpenCV (CAP_DSHOW + buffer 1, PelacakTanganHalus, & kontrol hands-free)
 ├── app/
 │   └── app.py                 # aplikasi Streamlit (Mode Loket, MJPEG lokal/WebRTC, kontrol hands-free + toggle, tombol Keluar & tutup CMD)
-└── reports/                   # hasil evaluasi, grafik, catatan uji pengguna
+├── reports/                   # hasil evaluasi (HASIL_DAN_EVALUASI_PROPOSAL.md, evaluasi_lintas_grup.json, confusion_matrix.png)
+└── untuk presentasi/          # materi presentasi finalis (PPTX, naskah MD & Word)
 ```
 
 ## 6. Cara Menjalankan
@@ -240,13 +242,13 @@ Sumber publik yang bisa diperiksa (**cek lisensi dan syarat sitasi masing-masing
 
 ## 8. Evaluasi
 
-| Metrik | Cara ukur | Target awal (sesuaikan) |
-|---|---|---|
-| Akurasi pada penutur yang tidak ada di data latih | Split per `person_id` | ≥ 85% |
-| Akurasi per huruf | Laporan klasifikasi | Tidak ada huruf < 70% |
-| Huruf yang sering tertukar | Confusion matrix | Dicatat dan dianalisis |
-| Kecepatan | Waktu per frame di laptop biasa (CPU-only) | < 200 ms *(terukur ~22–33 ms median di CPU, beban tambahan pelacak + hands-free < 0,3 ms/frame, RAM pipeline ~276 MB)* |
-| Uji pengguna | Skenario "mengeja nama di loket" dengan penutur BISINDO | Tingkat keberhasilan dan skor kepuasan |
+| Metrik | Cara ukur | Target awal | Hasil aktual (`evaluasi_lintas_grup.py`) |
+|---|---|---|---|
+| Akurasi pada penutur yang tidak ada di data latih | Leave-one-group-out (`P01` dikeluarkan dari latih) | ≥ 85% | **95,1%** pada 1.447 sampel webcam `P01` (Macro F1: **0,947**); lintas 4 grup: **95,1%–99,5%** |
+| Akurasi per huruf (`P01`) | Laporan klasifikasi per kelas | Tidak ada huruf < 70% | **21/26 huruf recall 100%**, **24/26 huruf ≥ 93%**; masih di bawah 70%: **`D` (52%)** & **`Z` (38%)** |
+| Huruf yang sering tertukar (`P01`) | Confusion matrix (`reports/evaluasi_lintas_grup.json`) | Dicatat dan dianalisis | `Z → O` (35), `D → P` (18), `D → S` (9), `U → L` (4) |
+| Kecepatan | Waktu per frame di laptop biasa (CPU-only) | < 200 ms | **21,7 ms median** (*p95* **32,1 ms**; beban tambahan pelacak + hands-free < 0,3 ms/frame, RAM ~276 MB) |
+| Uji pengguna | Skenario "mengeja nama di loket" dengan penutur BISINDO | Tingkat keberhasilan dan skor kepuasan | Belum dilaksanakan (target prioritas validasi komunitas tahap berikutnya) |
 
 Laporkan hasil **apa adanya**, termasuk kelemahan. Juri lebih menghargai angka jujur beserta analisisnya daripada angka tinggi yang tidak bisa dipertanggungjawabkan.
 

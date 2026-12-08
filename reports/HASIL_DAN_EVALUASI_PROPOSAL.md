@@ -1,79 +1,94 @@
 # Bab Hasil dan Evaluasi — Proposal Inovasi Software SignDesk
 
-> **Catatan Penggunaan:** Seluruh angka di bawah ini diambil murni dari hasil pengujian nyata repositori SignDesk (`train.py` & `evaluate.py`), tanpa angka yang dikarang. Jika Anda melakukan uji coba langsung bersama penutur Tuli/pengguna loket, tambahkan hasilnya pada subbab **Evaluasi Pengguna**.
+> **Catatan Penggunaan:** Seluruh angka di bawah ini diambil murni dari hasil pengujian nyata repositori SignDesk (`src/train.py`, `src/evaluate.py`, dan `src/evaluasi_lintas_grup.py` → `reports/evaluasi_lintas_grup.json`), tanpa angka yang dikarang. Jika Anda melakukan uji coba langsung bersama penutur Tuli/pengguna loket, tambahkan hasilnya pada subbab **Evaluasi Pengguna**.
 
 ---
 
 ## 1. Deskripsi Dataset dan Metodologi Evaluasi
 
-Pengembangan prototipe **SignDesk (Fase MVP: Alfabet BISINDO A–Z)** menggunakan pendekatan ekstraksi titik kunci tangan (*hand landmarks*) melalui **MediaPipe Hands** (`max_num_hands=2`). Setiap sampel direpresentasikan sebagai vektor fitur berukuran tetap **127 angka** yang terdiri atas:
+Pengembangan prototipe **SignDesk (Fase MVP: Alfabet BISINDO A–Z + Kamus Gestur Kustom + Kontrol Teks *Hands-Free*)** menggunakan pendekatan ekstraksi titik kunci tangan (*hand landmarks*) melalui **MediaPipe HandLandmarker** (`max_num_hands=2`), dipadukan dengan **`PelacakTanganHalus`** (*One Euro Filter* berbasis 5 titik telapak kaku 2D + *deadzone* + anti-blinking 2 frame + anti-duplikat). Setiap sampel direpresentasikan sebagai vektor fitur berukuran tetap **127 angka** yang terdiri atas:
 - Koordinat 3D `(x, y, z)` dari 21 titik per tangan untuk maksimal 2 tangan (126 angka) yang telah **diurutkan dari kiri ke kanan layar** berdasarkan posisi horizontal pergelangan tangan, kemudian **dinormalisasi secara bersama (*joint normalization*)** terhadap titik pusat dan rentang maksimum kedua tangan agar hubungan spasial antar-tangan pada huruf 2-tangan BISINDO tetap terjaga.
 - Penanda jumlah tangan terdeteksi (`jumlah_tangan`: `1.0` atau `2.0`) sebagai fitur ke-127.
 
-### Komposisi Data Nyata
-Total data bersih yang digunakan dalam eksperimen adalah **2.596 sampel** yang mencakup seluruh **26 kelas huruf (A–Z)**:
-1. **Dataset Citra Publik (`landmarks_dari_gambar.csv`)**: **1.138 sampel** berhasil diekstraksi dari 1.248 citra (110 citra dilewati karena tangan tidak terdeteksi oleh MediaPipe), yang berasal dari dua sumber:
-   - Dataset Kaggle BISINDO: **281 sampel**
-   - Dataset Mendeley BISINDO: **857 sampel**
-   - Huruf dengan jumlah sampel citra paling sedikit adalah huruf **Z** (**31 sampel**).
-2. **Dataset Rekaman Mandiri via Webcam (`landmarks_webcam.csv`)**: **1.458 sampel** dari **1 penutur mandiri (`person_id = P01`)**, dengan rata-rata **55–58 sampel per huruf**. Demi menjaga privasi, sistem hanya menyimpan vektor angka landmark beserta label huruf dan kode penutur tanpa menyimpan foto atau rekaman wajah.
+### Komposisi Data Nyata (Setelah Deduplikasi & Pembersihan Jumlah Tangan)
+Dari total **5.106 baris** mentah lintas 4 file CSV di `data/landmarks/`, proses pemuatan data (`src/train.py`) secara otomatis membuang **2.008 baris duplikat lintas CSV** dan **482 baris dengan jumlah tangan tidak konsisten** (misalnya foto huruf 2-tangan yang tangan keduanya luput dari MediaPipe). Total data bersih akhir adalah **2.616 sampel** yang mencakup seluruh **26 kelas huruf (A–Z)**:
+1. **Citra Publik (`1.169 sampel bersih`)**:
+   - `kaggle` (*Bahasa Isyarat Indonesia BISINDO Alphabets*, `achmadnoer`): **193 sampel**
+   - `mendeley` (koleksi BISINDO A–Z Mendeley Data): **426 sampel**
+   - `unknown` (gabungan `citra_bisindo` 174 sampel & `mendeley` tambahan 376 sampel): **550 sampel**
+2. **Rekaman Mandiri via Webcam (`P01` — `1.447 sampel bersih`)**:
+   - Berasal dari **1 penutur internal (`person_id = P01`)**, mencakup seluruh 26 huruf A–Z (55–58 sampel mentah/huruf). Demi menjaga privasi, sistem hanya menyimpan vektor angka landmark beserta label huruf dan kode penutur tanpa menyimpan foto atau rekaman wajah.
 
-### Skema Pengujian Lintas-Penutur (*Group Split*)
-Untuk menghindari kebocoran data (*data leakage*) dan mengukur kemampuan generalisasi model pada pengguna baru di dunia nyata, pembagian data latih dan data uji dilakukan menggunakan **`GroupShuffleSplit` berdasarkan `person_id`** (bukan pembagian acak per baris):
-- **Data Latih (`X_latih`)**: Seluruh data dari grup `kaggle` dan `mendeley` (**1.138 sampel** asli, yang diperkaya dengan **augmentasi pencerminan horizontal / *horizontal flip*** menjadi **2.276 sampel latih** untuk mengatasi perbedaan kamera *mirror* dan variasi tangan dominan kiri/kanan).
-- **Data Uji (`X_uji`)**: Seluruh data webcam dari penutur **`P01`** (**1.458 sampel**). Dengan skema ini, model sama sekali belum pernah melihat satu pun frame dari kamera maupun tangan penutur `P01` selama pelatihan.
+### Skema Pengujian Lintas-Grup (*Leave-One-Group-Out*)
+Untuk menghindari kebocoran data (*data leakage*) dan mengukur kemampuan generalisasi model pada sumber kamera/penutur yang tidak ikut dilatih, evaluasi dilakukan dengan mengeluarkan **seluruh sampel satu grup** sebagai data uji (`src/evaluasi_lintas_grup.py`). Skenario utama yang menjadi tolok ukur paling ketat adalah:
+- **Data Latih (`X_latih`)**: Seluruh 1.169 sampel citra publik (`kaggle`, `mendeley`, `unknown`), diperkaya dengan **augmentasi cermin horizontal** (`cerminkan_fitur`) serta **augmentasi rotasi ±7°/±10° & *jitter* landmark**.
+- **Data Uji (`X_uji`)**: Seluruh **1.447 sampel webcam** dari penutur **`P01`**. Dengan skema ini, model sama sekali belum pernah melihat satu pun frame dari kamera maupun tangan penutur `P01` selama pelatihan.
 
 ---
 
-## 2. Hasil Eksperimen dan Perbandingan Model
+## 2. Hasil Eksperimen dan Perkembangan Model
 
-Tabel berikut merangkum hasil evaluasi pada data uji lintas-penutur (`P01`, 1.458 sampel):
+Tabel berikut merangkum perkembangan performa pada uji lintas-penutur terhadap penutur webcam **`P01`**:
 
-| Tahap Eksperimen | Model | Jumlah Sampel Latih | Jumlah Sampel Uji (`P01`) | Akurasi Uji | Macro Precision | Macro Recall | Macro F1-Score |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Sebelum augmentasi cermin | Random Forest (300 pohon) | 1.138 | 1.458 | 37,7% | 0,30 | 0,38 | 0,32 |
-| Sebelum augmentasi cermin | MLP (128, 64) + StandardScaler | 1.138 | 1.458 | 35,0% | - | - | - |
-| **Setelah augmentasi cermin** | **MLP (128, 64) + StandardScaler** | **2.276** | **1.458** | **88,4%** | **0,88** | **0,88** | **0,86** |
+| Tahap Eksperimen | Model & Pipeline | Sampel Uji (`P01`) | Akurasi Uji | Macro F1-Score | Huruf Recall 100% | Huruf Recall < 70% |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| Baseline awal (tanpa cermin) | Random Forest (300 pohon) | 1.458 | 37,7% | 0,32 | - | - |
+| Baseline awal (tanpa cermin) | MLP (128, 64) + StandardScaler | 1.458 | 35,0% | - | - | - |
+| Iterasi 1 (+ cermin horizontal — Proposal Penyisihan) | MLP (128, 64) — sebelum pembersihan data | 1.458 | 88,4% | 0,86 | 16 / 26 | `U` (0%), `D` (11%), `Z` (30%) |
+| **Versi Final (`evaluasi_lintas_grup.py`)** | **MLP (128, 64) + pembersihan 482 baris + cermin + rotasi/jitter** | **1.447** | **95,1%** | **0,947** | **21 / 26** | **`D` (52%), `Z` (38%)** |
+
+### Hasil Uji Bergantian Lintas 4 Grup (`reports/evaluasi_lintas_grup.json`)
+
+| Grup yang Dikeluarkan Jadi Data Uji | Sampel Latih | Sampel Uji | Akurasi Uji | Macro F1 |
+| :--- | :---: | :---: | :---: | :---: |
+| **`P01` (Webcam, 1 penutur internal)** | 1.169 | 1.447 | **95,1%** | **0,947** |
+| `mendeley` (Citra publik) | 2.190 | 426 | 96,0% | 0,958 |
+| `unknown` (Citra BISINDO + Mendeley lain) | 2.066 | 550 | 95,6% | 0,957 |
+| `kaggle` (Citra publik) | 2.423 | 193 | 99,5% | 0,996 |
+
+### Performa Kecepatan & Uji Bentrok *Hands-Free* (CPU-Only)
+Pengukuran pada laptop pengembang (CPU AMD, Windows, tanpa GPU) menghasilkan:
+- **Median waktu proses per frame:** **19,7–21,7 ms** (*p95*: **29,9–32,1 ms**) untuk deteksi MediaPipe + ekstraksi fitur 127-D + klasifikasi MLP + kontrol gestur (jauh di bawah target NFR-01 `< 200 ms`, meningkat dari rata-rata ~35 ms pada versi proposal penyisihan).
+- **Beban tambahan pelacak halus (`One Euro Filter`) & kontrol *hands-free*:** `< 0,3 ms/frame` (RAM pipeline ~276 MB).
+- **Uji bentrok gestur kontrol *hands-free* terhadap 26 huruf A–Z:** Diuji pada seluruh **5.232 sampel** (2.616 asli + 2.616 cermin) — hanya terjadi **2 bentrok (0,04%)**, keduanya pada huruf `Z` Mendeley (`__SPASI__`).
 
 ### Temuan Utama
-1. **Dampak Krusial Augmentasi Cermin Horizontal pada BISINDO 2-Tangan**:
-   Sebelum augmentasi cermin, akurasi lintas-penutur hanya mencapai **37,7%** karena banyak huruf BISINDO 2-tangan yang tidak simetris (seperti `B, D, G, K, L, M, N, P, Q, S, T, Y`) memiliki orientasi tangan kiri-kanan yang terbalik antara foto dataset publik (diambil dari kamera depan/belakang oleh fotografer) dan rekaman webcam pengguna. Setelah menambahkan pencerminan fitur horizontal (`cerminkan_fitur`), akurasi uji pada penutur `P01` meningkat drastis menjadi **88,4%** dengan model **MLP (`MLPClassifier`)**, melampaui target awal MVP sebesar 75%.
-2. **Performa per Huruf**:
-   - **23 dari 26 huruf (88,5% alfabet)** mencapai *recall* **≥ 86%** (di atas ambang target 70% per huruf).
-   - **19 huruf mencapai *recall* sempurna 100%** pada penutur uji `P01`, yaitu: **B, C, E, F, G, H, I, J, M, N, P, Q, S, V, W, X**, serta 4 huruf lainnya berada di rentang 86%–98% (**A**: 86%, **K**: 93%, **L**: 93%, **O**: 98%, **R**: 95%, **T**: 98%, **Y**: 95%).
+1. **Dampak Krusial Augmentasi Cermin Horizontal & Pembersihan Data 2-Tangan:**
+   - Augmentasi cermin (`cerminkan_fitur`) mengatasi perbedaan orientasi kiri-kanan antara foto dataset publik dan kamera webcam, menaikkan akurasi dari **37,7% → 88,4%**.
+   - Pembersihan otomatis **482 baris jumlah tangan tak konsisten** (bersama perbaikan sampel `U` dan augmentasi rotasi/jitter) menaikkan recall huruf `U` dari **0% → 93%** dan akurasi total pada `P01` dari **88,4% → 95,1%**.
+2. **Performa per Huruf (`P01`):**
+   - **21 dari 26 huruf** mencapai *recall* sempurna **100%** (`A, B, C, E, F, G, H, I, J, L, M, N, O, P, Q, R, S, T, V, W, X`).
+   - **24 dari 26 huruf (92,3% alfabet)** mencapai *recall* **≥ 93%** (`K`: 96%, `Y`: 95%, `U`: 93%).
 
 ---
 
 ## 3. Analisis Kesalahan (*Error Analysis*), Kelemahan, dan Keterbatasan
 
-Berdasarkan *Confusion Matrix* (`reports/confusion_matrix.png`), terdapat **5 pasangan huruf yang paling sering tertukar** pada pengujian lintas-domain murni (model dilatih dari foto publik, diuji pada webcam `P01`):
+Pada pengujian `P01` terbaru (1.447 sampel, hanya klasifikator MLP tanpa penstabil frame dan tanpa sensor lengan `Z`), kesalahan terkonsentrasi pada **2 huruf di bawah target 70%**:
 
-1. **`U` ditebak sebagai `H` (56 kali — *recall* `U` = 0%)**:
-   - *Penyebab*: Pada dataset citra publik (`kaggle` dan `mendeley`), terdapat beberapa foto huruf `H` (isyarat 2 tangan) yang tangan keduanya tertutup atau gagal terdeteksi oleh MediaPipe sehingga tercatat sebagai isyarat **1 tangan** (`jumlah_tangan = 1.0`) dengan jari telunjuk tegak lurus ke atas. Saat penutur `P01` memperagakan huruf `U` (1 tangan) dengan telunjuk tegak, koordinatnya berimpit dengan sampel `H` yang gagal deteksi tangan kedua tersebut.
-   - *Mitigasi*: Menambahkan penyaring konsistensi jumlah tangan (`jumlah_tangan`) pada tahap pemuatan data latih serta memperjelas lengkungan jari telunjuk-jempol pada huruf `U`.
-2. **`D` ditebak sebagai `S` (32 kali) dan `P` (18 kali — *recall* `D` = 11%)**:
-   - *Penyebab*: Huruf `D`, `S`, dan `P` pada BISINDO sama-sama menggunakan 2 tangan dengan jari yang membentuk lengkungan/kontak pada telunjuk tangan pasangan. Perbedaan sudut kemiringan kamera webcam terhadap dada/wajah menggeser proporsi koordinat vertikal (`y`) antar kedua tangan.
-3. **`Z` ditebak sebagai `O` (28 kali) dan `E` (11 kali — *recall* `Z` = 30%)**:
-   - *Penyebab*: Huruf `Z` memiliki jumlah data latih paling sedikit di dataset citra publik (hanya **31 sampel**) dan pada BISINDO melibatkan unsur sudut/gerakan yang pada fase MVP masih didekati sebagai pose statis.
+1. **`Z` ditebak sebagai `O` (35 kali — *recall* `Z` = 38%)**:
+   - *Penyebab*: Pada BISINDO, huruf `Z` melibatkan postur **satu lengan utuh** (bahu–siku–telapak datar), sedangkan detektor tangan hanya membaca 21 titik telapak/jari dan data latih citra publik `Z` sangat sedikit.
+   - *Mitigasi di Aplikasi*: Ditambahkan sensor 1 lengan *on-demand* (`src/arm_z_sensor.py` memakai MediaPipe PoseLandmarker Lite) khusus huruf `Z`, sekaligus menandai `Z` sebagai `[eksperimental]` di layar.
+2. **`D` ditebak sebagai `P` (18 kali) dan `S` (9 kali — *recall* `D` = 52%)**:
+   - *Penyebab*: Huruf `D`, `P`, dan `S` pada BISINDO sama-sama menggunakan 2 tangan dengan kontak jari pada telunjuk pasangan, sehingga kemiringan sudut webcam menggeser koordinat relatif vertikal (`y`).
+   - *Mitigasi*: Augmentasi rotasi ±7°/±10° & *jitter* sudah menaikkan recall `D` dari 11% → 52%; perbaikan lanjutan membutuhkan variasi data multi-penutur dan sudut kamera beragam.
 
 ### Keterbatasan Sistem Saat Ini (Jujur & Transparan)
-- **Cakupan terbatas pada ejaan jari (*fingerspelling* A–Z)**: Sistem baru menerjemahkan alfabet untuk mengeja nama, kode, atau kata pendek di loket layanan, belum mencakup kosakata/kalimat utuh BISINDO maupun ekspresi non-manual.
-- **Huruf dinamis (`J` dan `Z`) masih bersifat eksperimental**: Diperlakukan sebagai pose akhir statis dan telah diberi penanda `[eksperimental]` secara eksplisit pada antarmuka pengguna.
-- **Jumlah penutur webcam masih terbatas (`1 penutur mandiri / P01`)**: Diperlukan penambahan variasi penutur webcam (`P02`, `P03`, dst.) dan verifikasi langsung bersama penutur Tuli pengguna BISINDO.
-- **Ketergantungan pada pencahayaan dan *occlusion***: Ketika dua tangan saling menutupi (*self-occlusion*) secara ekstrem di depan kamera atau latar belakang pakaian sangat mirip dengan warna kulit, MediaPipe Hands dapat kehilangan deteksi salah satu tangan.
+- **Evaluasi baru memakai 1 penutur webcam internal (`P01`)**: Frame rekaman webcam bersifat berurutan (bukan sampel independen dari banyak orang), sehingga angka 95,1% belum mencerminkan variasi bentuk tangan pengguna nyata di loket.
+- **Belum diuji langsung bersama penutur Tuli / di loket sungguhan**: Validasi langsung bersama komunitas Tuli (GERKATIN, PUSBISINDO, SLB) dan pilot di 1 loket nyata menjadi prioritas langkah berikutnya.
+- **Cakupan MVP terbatas pada alfabet A–Z + Kamus Gestur Kustom statis**: Belum mencakup kalimat kontinu BISINDO maupun ekspresi non-manual. Akurasi Kamus Gestur Kustom belum dievaluasi secara kuantitatif.
+- **Huruf dinamis (`J` dan `Z`) masih bersifat `[eksperimental]`**: Model MVP masih membaca pose diam per frame; huruf bergerak akan ditangani model sekuens (LSTM/GRU) di Fase 2.
 
 ---
 
-## 4. Keterkaitan dengan SDGs dan Asta Cita
+## 4. Keterkaitan dengan UU No. 8/2016, SDGs, dan Asta Cita
 
-1. **SDG 4 (Pendidikan Berkualitas)**:
-   Menyediakan sarana literasi dua arah bagi petugas layanan pendidikan/kampus dan mahasiswa/pelajar Tuli, sekaligus memperkenalkan bentuk alfabet BISINDO secara visual melalui fitur *Teks ke Isyarat* pada Mode Loket.
-2. **SDG 8 (Pekerjaan Layak dan Pertumbuhan Ekonomi)**:
-   Menurunkan hambatan komunikasi di loket pelayanan kerja, perbankan, dan administrasi publik sehingga penyandang disabilitas rungu/wicara memiliki akses yang lebih setara terhadap layanan ketenagakerjaan dan ekonomi.
-3. **SDG 9 (Industri, Inovasi, dan Infrastruktur)**:
-   Membangun infrastruktur layanan publik digital yang inklusif namun **ringan (*lightweight*)**: berjalan di CPU laptop standar loket menggunakan ekstraksi fitur geometris 127 dimensi + `MLP` tanpa memerlukan GPU mahal atau koneksi server eksternal, serta menjamin **privasi penuh (*on-device processing*)** karena video tidak pernah disimpan.
-4. **Asta Cita 4 (Memperkuat pembangunan sumber daya manusia, sains, teknologi, pendidikan, kesehatan, serta penguatan peran perempuan, pemuda, dan penyandang disabilitas)**:
-   Mendukung aksesibilitas layanan publik (kesehatan, administrasi kependudukan, pendidikan) bagi penyandang disabilitas Tuli di Indonesia dengan mengutamakan **BISINDO** sebagai bahasa isyarat yang tumbuh di komunitas Tuli Indonesia, dilengkapi etika penggunaan yang jelas bahwa sistem ini adalah *"alat bantu komunikasi dasar, bukan pengganti juru bahasa isyarat."*
+1. **UU No. 8 Tahun 2016 Pasal 19 & Pasal 24**: Mendukung pemenuhan hak penyandang disabilitas atas akomodasi yang layak, penerjemahan di tempat layanan publik tanpa tambahan biaya (Pasal 19), serta hak memperoleh fasilitas komunikasi bahasa isyarat dalam interaksi resmi (Pasal 24).
+2. **SDG 3 (Kehidupan Sehat & Sejahtera — pendukung)**: Konteks pendaftaran layanan kesehatan tempat salah paham data berdampak serius.
+3. **SDG 4 (Pendidikan Berkualitas)**: Menyediakan sarana literasi dua arah di loket layanan pendidikan/kampus dan memperkenalkan bentuk alfabet BISINDO secara visual melalui Sisi Petugas (*Teks → Isyarat*).
+4. **SDG 8 (Pekerjaan Layak dan Pertumbuhan Ekonomi)**: Menurunkan hambatan komunikasi di loket pelayanan kerja, perbankan, dan administrasi publik.
+5. **SDG 9 (Industri, Inovasi, dan Infrastruktur)**: Teknologi asistif ringan (*lightweight*) yang berjalan di CPU laptop standar loket (median ~20–22 ms/frame, tanpa GPU, tanpa server cloud) serta menjamin privasi penuh (*zero video storage*).
+6. **Asta Cita 4**: Penguatan SDM dan inklusi penyandang disabilitas berbasis **BISINDO** (dengan target evaluasi kegunaan **SUS ≥ 68** pada tahap uji pengguna berikutnya), dilengkapi posisi etis tegas bahwa SignDesk adalah *"alat bantu komunikasi dasar, bukan pengganti juru bahasa isyarat."*
 
 ---
 
@@ -81,30 +96,20 @@ Berdasarkan *Confusion Matrix* (`reports/confusion_matrix.png`), terdapat **5 pa
 
 ### Pertanyaan 1: *"Mengapa kalian hanya menerjemahkan alfabet (A–Z), padahal percakapan sehari-hari penutur Tuli menggunakan kosakata isyarat dan ekspresi wajah?"*
 - **Saran Jawaban**:
-  "Betul sekali, Bapak/Ibu. Dalam skenario **loket layanan publik** (seperti pendaftaran pasien, pembuatan KTP, atau loket akademik), informasi paling krusial yang sering salah ditangkap oleh petugas yang tidak bisa berbahasa isyarat adalah **data spesifik yang harus dieja**, seperti **nama lengkap, inisial, kode booking, atau nama jalan**. Oleh karena itu, pada fase MVP ini kami memfokuskan SignDesk pada *fingerspelling* alfabet A–Z BISINDO yang akurat untuk 1 maupun 2 tangan, sambil mencantumkan disclaimer tegas di aplikasi bahwa SignDesk adalah *alat bantu komunikasi dasar di loket, bukan pengganti Juru Bahasa Isyarat (JBI)*."
+  "Betul sekali, Bapak/Ibu. Alfabet memang bukan untuk percakapan penuh. Namun di **loket layanan publik**, data paling krusial yang sering salah tangkap justru data spesifik yang wajib dieja: **nama lengkap, inisial, kode booking, atau nama jalan**. Untuk kata layanan yang sering diulang kami menyediakan **Kamus Gestur Kustom** (12 sampel webcam tanpa *retraining*) dan kontrol teks *hands-free*, sementara kosakata layanan penuh adalah target Fase 2 dengan model sekuens."
 
-### Pertanyaan 2: *"Banyak proyek AI bahasa isyarat mengklaim akurasi 99%, mengapa akurasi kalian 88,4% dan masih ada huruf seperti D dan Z yang rendah?"*
+### Pertanyaan 2: *"Apakah angka 95,1% tidak terlalu optimis? Bagaimana jaminannya pada pengguna baru?"*
 - **Saran Jawaban**:
-  "Angka 99% pada banyak penelitian pemula biasanya diperoleh dari **pembagian data acak (*random split*)**, di mana frame ke-1 dan frame ke-2 dari video orang yang sama masuk ke data latih dan data uji sekaligus — itu adalah *data leakage*. Di SignDesk, kami menggunakan evaluasi yang jujur dengan **`GroupShuffleSplit` berdasarkan `person_id`**: model dilatih 100% dari dataset foto publik (Kaggle & Mendeley, 1.138 sampel) dan diuji pada 1.458 sampel webcam dari penutur baru (`P01`) yang belum pernah dilihat model sama sekali. Dalam pengujian lintas-domain murni ini, 23 dari 26 huruf sudah mencapai recall 86%–100% dengan rata-rata **88,4%**. Kami juga melaporkan secara transparan 3 huruf yang masih lemah (`U`, `D`, `Z`) beserta akar masalah teknisnya pada *confusion matrix*."
+  "Kami menghindari *random split* yang menyebabkan *data leakage* dan menguji model dengan **mengeluarkan seluruh data penutur webcam `P01`** dari pelatihan (`src/evaluasi_lintas_grup.py`). Model dilatih 100% dari 1.169 foto publik lalu diuji pada 1.447 sampel webcam `P01`, menghasilkan **95,1%** (F1 makro 0,947) dengan 21 huruf recall 100%. Namun kami juga jujur mengakui keterbatasannya: penutur webcam baru 1 orang (`P01`) dengan frame berurutan dan masih ada 2 huruf lemah (`D` 52%, `Z` 38%), sehingga validasi multi-penutur bersama komunitas Tuli menjadi langkah pertama kami."
 
-### Pertanyaan 3: *"Kenapa tidak memakai Deep Learning berbasis CNN/Vision Transformer langsung pada gambar kamera, melainkan memakai MediaPipe + MLP?"*
+### Pertanyaan 3: *"Kenapa tidak memakai Deep Learning berbasis CNN/Vision Transformer langsung pada gambar kamera, melainkan MediaPipe + MLP?"*
 - **Saran Jawaban**:
-  "Ada tiga alasan rekayasa (*engineering*) untuk kebutuhan loket layanan publik:
-  1. **Kecepatan di perangkat standar**: Laptop loket kelurahan/puskesmas umumnya tidak memiliki GPU diskrit. Ekstraksi 127 angka landmark + `MLPClassifier` berjalan *real-time* di CPU biasa dengan latensi milidetik.
-  2. **Ketahanan terhadap latar belakang**: Model CNN gambar mentah mudah mengalami *overfitting* pada warna baju atau tembok di belakang pengunjung. Dengan normalisasi bersama (*joint normalization*) pada titik landmark, model hanya fokus pada geometri relatif kedua tangan.
-  3. **Privasi**: Saat mengumpulkan data latih baru (`collect_data.py`), kami hanya menyimpan 127 angka koordinat ke CSV tanpa pernah menyimpan foto wajah atau tubuh pengunjung."
+  "Ada tiga alasan *engineering* untuk komputer loket publik: (1) **Kecepatan di CPU biasa** — terukur median **21,7 ms per frame** tanpa GPU diskrit; (2) **Ketahanan terhadap latar belakang** — normalisasi bersama pada 127 angka landmark membuat model fokus pada geometri tangan, bukan warna baju/tembok; dan (3) **Privasi** — kamera diproses di RAM dan tidak pernah menyimpan foto/video wajah pengunjung."
 
-### Pertanyaan 4: *"Bagaimana sistem kalian menangani perbedaan tangan kiri/kanan (kidal) dan perbedaan huruf 1 tangan vs 2 tangan di BISINDO?"*
+### Pertanyaan 4: *"Bagaimana menangani perbedaan tangan kidal/kanan, kamera mirror, dan getaran saat 2 tangan berdekatan?"*
 - **Saran Jawaban**:
-  "Kami merancang tiga mekanisme khusus di `src/features.py` dan `src/train.py`:
-  1. Kami **tidak bergantung** pada label `Left`/`Right` bawaan MediaPipe yang sering terbalik saat kamera dicerminkan, melainkan mengurutkan tangan berdasarkan koordinat horizontal `x` pergelangan tangan di layar.
-  2. Kami melakukan **normalisasi bersama (*joint normalization*)** untuk kedua tangan sekaligus sehingga jarak dan posisi relatif tangan kiri terhadap tangan kanan tidak hilang.
-  3. Kami menambahkan **augmentasi pencerminan horizontal (`cerminkan_fitur`)** pada data latih yang membalik sumbu `x` sekaligus menukar urutan slot tangan 1 dan tangan 2, yang terbukti menaikkan akurasi lintas-penutur kami dari **37,7% menjadi 88,4%**."
+  "Kami tidak bergantung pada label `Left`/`Right` bawaan MediaPipe melainkan mengurutkan tangan berdasarkan koordinat `x` pergelangan, menerapkan *joint normalization* + augmentasi cermin horizontal, serta menambahkan **`PelacakTanganHalus`** (*One Euro Filter* berbasis 5 titik telapak 2D + *deadzone* + redaman ekstra 2-tangan dekat dan anti-blinking 2 frame) agar huruf 2-tangan seperti `M`, `N`, dan `Y` tetap stabil."
 
-### Pertanyaan 5: *"Bagaimana mencegah huruf masuk berulang-ulang atau salah ketik saat tangan pengunjung baru bergerak berganti huruf di depan kamera?"*
+### Pertanyaan 5: *"Bagaimana mencegah huruf masuk berulang-ulang atau memaksa menebak saat tangan bergerak, dan bagaimana pengunjung mengoreksi teks tanpa menyentuh mouse petugas?"*
 - **Saran Jawaban**:
-  "Kami membangun modul penstabil prediksi (`src/stabilizer.py`) dengan 4 lapis pengaman:
-  1. **Ambang keyakinan (*confidence threshold* 70%)** untuk membuang prediksi saat tangan masih bergerak/transisi.
-  2. **Voting mayoritas 10 frame terakhir** sehingga 1–2 frame *noise* tidak mengubah huruf.
-  3. **Konfirmasi waktu stabil 1,0 detik** (dilengkapi indikator *progress bar* visual di layar agar pengunjung tahu kapan hurufnya terkunci).
-  4. **Jeda huruf sama (*cooldown* 1,0 detik)** serta tombol koreksi (**Spasi, Hapus, Reset**) agar menahan tangan terlalu lama tidak menghasilkan huruf ganda seperti `AAAA`."
+  "Kami menggabungkan **Gerbang OOD** (menolak pose asing/netral), **penstabil 4 lapis** (`src/stabilizer.py`: ambang keyakinan 70%, margin top-1/top-2 ≥ 0,15, **voting 8 frame**, tahan stabil 1,0 detik + *cooldown* 1,0 detik), serta **kontrol teks *hands-free* hibrida**: *Auto-Space* otomatis saat tangan diturunkan (1,8 dtk) dan gestur non-bentrok (`🖐️` Spasi, `👎` Hapus, `🖐️🖐️` Reset) yang bisa diaktifkan/dimatikan lewat checkbox bersama tombol manual cadangan."
