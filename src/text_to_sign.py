@@ -122,14 +122,18 @@ def siapkan_aset_alfabet():
     return jumlah_siap
 
 
-def teks_ke_isyarat(teks):
+def teks_ke_isyarat(teks, kamus=None):
     """Ubah string teks menjadi daftar item isyarat untuk ditampilkan di UI.
+
+    Jika `kamus` (KamusKustom) diberikan dan ada kata/frasa yang cocok di Kamus Kustom,
+    sistem otomatis menampilkannya sebagai 1 kartu gambar sampel kamus kustom,
+    sedangkan kata lainnya tetap dieja per huruf menggunakan gambar di assets/alfabet/.
 
     Kembalikan dict:
       - teks_bersih      : string hasil pembersihan (huruf besar)
       - karakter_dibuang : list karakter yang diabaikan (angka/tanda baca)
-      - kata_isyarat     : list per kata, tiap kata berisi list dict:
-                           {"huruf": 'A', "path_gambar": Path/None, "eksperimental": bool}
+      - kata_isyarat     : list per kata/frasa, tiap item berisi list dict:
+                           {"huruf": str, "path_gambar": Path/None, "eksperimental": bool, "dari_kamus": bool}
     """
     teks_bersih, dibuang = bersihkan_teks(teks)
     if not teks_bersih:
@@ -139,16 +143,45 @@ def teks_ke_isyarat(teks):
             "kata_isyarat": [],
         }
 
+    peta_kamus = kamus.peta_gambar_per_arti() if kamus is not None else {}
+    # Urutkan frasa kamus terpanjang dulu agar frasa 2+ kata (mis. "TERIMA KASIH") cocok utuh
+    frasa_kamus = sorted(peta_kamus.keys(), key=lambda s: len(s.split()), reverse=True)
+
+    token = teks_bersih.split(" ")
     daftar_kata = []
-    for kata in teks_bersih.split(" "):
-        item_kata = []
-        for huruf in kata:
-            item_kata.append({
-                "huruf": huruf,
-                "path_gambar": cari_gambar_huruf(huruf),
-                "eksperimental": huruf in config.HURUF_EKSPERIMENTAL,
-            })
-        daftar_kata.append(item_kata)
+    i = 0
+    while i < len(token):
+        cocok_frasa = None
+        for frasa in frasa_kamus:
+            bagian = frasa.split(" ")
+            n = len(bagian)
+            if token[i : i + n] == bagian:
+                cocok_frasa = (frasa, n)
+                break
+
+        if cocok_frasa is not None:
+            frasa, n = cocok_frasa
+            daftar_kata.append([
+                {
+                    "huruf": frasa,
+                    "path_gambar": peta_kamus.get(frasa),
+                    "eksperimental": False,
+                    "dari_kamus": True,
+                }
+            ])
+            i += n
+        else:
+            kata = token[i]
+            item_kata = []
+            for huruf in kata:
+                item_kata.append({
+                    "huruf": huruf,
+                    "path_gambar": cari_gambar_huruf(huruf),
+                    "eksperimental": huruf in config.HURUF_EKSPERIMENTAL,
+                    "dari_kamus": False,
+                })
+            daftar_kata.append(item_kata)
+            i += 1
 
     return {
         "teks_bersih": teks_bersih,

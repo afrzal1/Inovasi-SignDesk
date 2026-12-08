@@ -17,6 +17,7 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.cluster import MiniBatchKMeans
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import GroupShuffleSplit, train_test_split
 from sklearn.neural_network import MLPClassifier
@@ -66,6 +67,18 @@ def muat_data():
     if len(tabel) < awal:
         print(f"Dibuang {awal - len(tabel)} baris rusak/label tidak valid.")
 
+    # Hapus duplikasi baris fitur lintas CSV (prioritaskan person_id yang jelas, bukan 'unknown')
+    sebelum_dedup = len(tabel)
+    tabel["_prioritas_pid"] = (tabel["person_id"].str.lower() == "unknown").astype(int)
+    tabel = (
+        tabel.sort_values("_prioritas_pid", kind="stable")
+        .drop_duplicates(subset=["label"] + kolom_fitur, keep="first")
+        .drop(columns=["_prioritas_pid"])
+        .reset_index(drop=True)
+    )
+    if len(tabel) < sebelum_dedup:
+        print(f"Dibuang {sebelum_dedup - len(tabel)} baris duplikat lintas file CSV.")
+
     # Buang baris yang jumlah tangannya tidak sesuai mayoritas huruf tersebut
     # (contoh: foto huruf 2-tangan seperti H yang tangan keduanya gagal terdeteksi MediaPipe).
     if "jumlah_tangan" in tabel.columns:
@@ -79,6 +92,11 @@ def muat_data():
                 f"Dibuang {sebelum_filter - len(tabel)} baris yang jumlah tangannya "
                 "tidak konsisten (gagal deteksi tangan ke-2)."
             )
+
+    # Samakan normalisasi 3D di seluruh baris agar 100% konsisten dengan fitur kamera live
+    tabel[kolom_fitur] = features.normalisasi_ulang_matriks(
+        tabel[kolom_fitur].values.astype(np.float32)
+    )
 
     print(f"Total data bersih: {len(tabel)} baris, {tabel['label'].nunique()} huruf.")
     return tabel
@@ -131,12 +149,62 @@ def buat_model_rf():
 
 
 def buat_model_mlp():
-    # StandardScaler membantu MLP; Random Forest tidak membutuhkannya.
+    # StandardScaler membantu MLP; alpha=0.005 membantu kalibrasi probabilitas agar tidak overconfident.
     return make_pipeline(
         StandardScaler(),
-        MLPClassifier(hidden_layer_sizes=config.MLP_LAPISAN, max_iter=config.MLP_MAKS_ITERASI,
-                      early_stopping=True, random_state=config.RANDOM_SEED),
+        MLPClassifier(
+            hidden_layer_sizes=config.MLP_LAPISAN,
+            alpha=0.005,
+            max_iter=config.MLP_MAKS_ITERASI,
+            early_stopping=True,
+            random_state=config.RANDOM_SEED,
+        ),
     )
+
+
+def bangun_profil_kelas(X_latih, y_latih, maks_prototipe=32):
+    """Bangun bank prototipe & daftar jumlah tangan valid per kelas untuk menolak pose non-isyarat (OOD)."""
+    profil = {}
+    for label in sorted(set(y_latih)):
+        sub = X_latih[y_latih == label]
+        tangan_valid = sorted({2 if round(float(v[-1])) >= 2 else 1 for v in sub})
+        bank = {}
+        for nh in tangan_valid:
+            sub_nh = sub[(sub[:, -1] > 1.5) == (nh == 2)]
+            dim = nh * features.UKURAN_TANGAN
+            n_titik = nh * features.TITIK_PER_TANGAN
+            pts = sub_nh[:, :dim].astype(np.float32)
+            if len(pts) > maks_prototipe:
+                km = MiniBatchKMeans(
+                    n_clusters=maks_prototipe,
+                    random_state=config.RANDOM_SEED,
+                    n_init=3,
+                )
+                km.fit(pts)
+                proto = km.cluster_centers_.astype(np.float32)
+            else:
+                proto = pts.copy()
+            d_all = np.sqrt(np.sum((pts[:, None, :] - proto[None, :, :]) ** 2, axis=2) / n_titik)
+            d_min = d_all.min(axis=1)
+            info_bank = {
+                "prototipe": proto,
+                "radius_p95": float(np.percentile(d_min, 95)),
+            }
+            if nh == 2:
+                celah_list = []
+                perg_list = []
+                for row in sub_nh:
+                    c_rel, p_rel = features.hitung_jarak_antar_tangan(row)
+                    celah_list.append(c_rel)
+                    perg_list.append(p_rel)
+                info_bank["celah_p95"] = float(np.percentile(celah_list, 95))
+                info_bank["pergelangan_p95"] = float(np.percentile(perg_list, 95))
+            bank[nh] = info_bank
+        profil[str(label)] = {
+            "tangan_valid": tangan_valid,
+            "bank": bank,
+        }
+    return profil
 
 
 def main():
@@ -158,9 +226,15 @@ def main():
 
     # Augmentasi cermin horizontal pada data latih:
     # Mengatasi perbedaan kamera mirror vs foto dataset sekaligus tangan kidal/kanan.
-    X_latih = np.vstack([X_latih, features.cerminkan_fitur(X_latih)])
-    y_latih = np.concatenate([y_latih, y_latih])
-    print(f"Data latih setelah augmentasi cermin kiri-kanan: {len(X_latih)} sampel")
+    X_cermin = np.vstack([X_latih, features.cerminkan_fitur(X_latih)])
+    y_cermin = np.concatenate([y_latih, y_latih])
+    print(f"Data latih setelah augmentasi cermin kiri-kanan: {len(X_cermin)} sampel")
+
+    # Augmentasi rotasi sudut kecil & noise landmark halus (tahan kamera jauh & kemiringan tangan)
+    X_latih, y_latih = features.augmentasi_rotasi_jitter(
+        X_cermin, y_cermin, seed=config.RANDOM_SEED
+    )
+    print(f"Data latih setelah augmentasi rotasi & jitter: {len(X_latih)} sampel")
 
     tidak_ada_di_latih = sorted(set(y_uji) - set(y_latih))
     if tidak_ada_di_latih:
@@ -183,16 +257,24 @@ def main():
             print("  ! Selisih besar: tanda overfitting / data uji berbeda dari data latih.")
 
     nama_terbaik = max(hasil, key=lambda n: hasil[n][0])
+    model_terbaik = kandidat[nama_terbaik]
+    # Matikan paralelisasi saat inferensi 1 frame agar tidak menimbulkan jeda thread-pool di real-time
+    if hasattr(model_terbaik, "n_jobs"):
+        model_terbaik.n_jobs = 1
+
     print(f"\nModel terbaik: {nama_terbaik} (akurasi uji {hasil[nama_terbaik][0]:.3f})")
+    print("Membangun profil geometri per kelas (filter pose non-isyarat / OOD) ...")
+    profil_kelas = bangun_profil_kelas(X_cermin, y_cermin)
 
     config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
     joblib.dump({
-        "model": kandidat[nama_terbaik],
+        "model": model_terbaik,
         "nama_model": nama_terbaik,
-        "labels": list(kandidat[nama_terbaik].classes_),
+        "labels": list(model_terbaik.classes_),
         "mode_split": mode,
         "grup_uji": grup_uji,
         "kolom_fitur": kolom_fitur,
+        "profil_kelas": profil_kelas,
     }, config.MODEL_PATH)
     print(f"Model disimpan: {config.MODEL_PATH}")
     print("Lanjut: python src/evaluate.py")
