@@ -32,16 +32,43 @@ CERMINKAN_KAMERA = True  # tampilan mirror agar natural bagi pengguna
 
 # ---------- MediaPipe ----------
 MAKS_TANGAN = 2
-MIN_KEYAKINAN_DETEKSI = 0.55
-MIN_KEYAKINAN_TRACKING = 0.60
-SMOOTHING_LANDMARK_ALPHA = 0.78  # penghalusan visual titik skeleton (0-1, makin besar makin responsif)
-GUNAKAN_SENSOR_LENGAN_Z = True   # aktifkan sensor pose 1 lengan KHUSUS untuk verifikasi huruf Z
+PRIORITASKAN_MEDIAPIPE_TASKS = True  # utamakan HandLandmarker (Tasks API) agar deteksi ganda lebih minim
+MIN_KEYAKINAN_DETEKSI = 0.55         # tangan ke-2 yang saling menutupi (M/N/Y) tetap stabil; ghost hand ditahan anti-duplikat
+MIN_KEYAKINAN_KEHADIRAN = 0.55       # ambang kehadiran tangan khusus MediaPipe Tasks API
+MIN_KEYAKINAN_TRACKING = 0.58
+SMOOTHING_LANDMARK_ALPHA = 0.78      # cadangan EMA (tetap disimpan demi kompatibilitas)
+GUNAKAN_SENSOR_LENGAN_Z = True       # aktifkan sensor pose 1 lengan KHUSUS untuk verifikasi huruf Z
+
+# ---------- Pelacakan & Penghalusan Real-Time (One Euro Filter + Anti-Blinking) ----------
+# Kecepatan dihitung dari 5 titik telapak kaku 2D + deadzone agar jitter oklusi jari/z (M/N/Y) tidak memicu beta
+ONE_EURO_MIN_CUTOFF = 1.8            # halus saat 1 tangan atau 2 tangan terpisah (rentang: 1.2 - 2.5)
+ONE_EURO_MIN_CUTOFF_DEKAT = 1.1      # redaman ekstra saat 2 tangan berdekatan/bersentuhan (M, N, Y, Q, W)
+ONE_EURO_BETA = 20.0                 # tetap super responsif (~10 ms) saat tangan bergeser di skala 0..1
+ONE_EURO_D_CUTOFF = 2.0              # cepat mendeteksi awal pergeseran tangan
+ONE_EURO_DEADZONE = 0.07             # ambang kecepatan minimum telapak 2D sebelum beta aktif (menahan jitter diam)
+
+# Anti-duplikat (mencegah 1 tangan terbaca 2x, tetap aman untuk 2 tangan BISINDO yang bersentuhan)
+AMBANG_IOU_DUPLIKAT = 0.55
+AMBANG_JARAK_PERGELANGAN_DUPLIKAT = 0.35
+
+# Anti-blinking (konfirmasi tangan muncul & tahan sesaat saat motion blur)
+FRAME_KONFIRMASI_TANGAN = 2          # tangan baru harus muncul >= 2 frame beruntun sebelum ditampilkan
+FRAME_TAHAN_TANGAN_HILANG = 2        # tahan posisi terakhir 2 frame saat hilang sesaat
+JARAK_COCOK_TRACKER_MAKS = 0.28      # jarak maks pencocokan ID tangan antar frame (koordinat 0-1)
 
 # ---------- Penstabil prediksi ----------
 JUMLAH_FRAME_VOTING = 8       # N prediksi terakhir untuk voting
 AMBANG_KEYAKINAN = 0.70       # di bawah ini prediksi diabaikan
 DETIK_STABIL = 1.0            # huruf harus stabil selama ini sebelum masuk teks
 DETIK_JEDA_HURUF_SAMA = 1.0   # jeda/perubahan sebelum huruf sama boleh masuk lagi
+
+# ---------- Kontrol Teks Hands-Free (Auto-Space & Gestur Kontrol) ----------
+KONTROL_GESTUR_AKTIF = True   # aktifkan gestur kontrol: 🖐️ Spasi, 👎 Hapus, 🖐️🖐️ Reset
+AUTO_SPASI_AKTIF = True       # otomatis tambah spasi saat tangan diturunkan/kosong setelah kata
+DETIK_AUTO_SPASI = 1.8        # durasi tanpa tangan sebelum otomatis menyisipkan 1 spasi
+DETIK_TAHAN_SPASI = 0.85      # tahan 1 telapak terbuka (🖐️) untuk Spasi
+DETIK_TAHAN_HAPUS = 0.90      # tahan jempol ke bawah (👎) untuk Hapus 1 huruf
+DETIK_TAHAN_RESET = 1.80      # tahan 2 telapak terbuka (🖐️🖐️) untuk Reset semua teks
 
 # ---------- Penyaring Pose Non-Isyarat (OOD / Gerbang Geometri) ----------
 # Menolak pose netral/asing (mis. telapak terbuka '5') agar tidak dipaksa jadi huruf Q/O/L

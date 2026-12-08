@@ -71,8 +71,25 @@ def gambar_antarmuka(frame, huruf_mentah, keyakinan, status_stabil, nama_model, 
     huruf_tampil = status_stabil["huruf_stabil"] or (huruf_mentah if huruf_mentah else "-")
     persen = int(round(keyakinan * 100))
     warna_huruf = (0, 255, 0) if status_stabil["huruf_stabil"] else (0, 200, 255)
+    warna_bar = (0, 255, 120)
+    teks_tahan = "Tahan ~1 dtk untuk ketik"
 
-    if huruf_tampil == "-" and ada_tangan:
+    if huruf_tampil == features.KONTROL_SPASI:
+        teks_prediksi = "Kontrol: SPASI (tahan)"
+        warna_huruf = (255, 220, 0)
+        warna_bar = (255, 220, 0)
+        teks_tahan = "Telapak terbuka = Spasi"
+    elif huruf_tampil == features.KONTROL_HAPUS:
+        teks_prediksi = "Kontrol: HAPUS 1 HURUF"
+        warna_huruf = (0, 175, 255)
+        warna_bar = (0, 175, 255)
+        teks_tahan = "Jempol ke bawah = Hapus"
+    elif huruf_tampil == features.KONTROL_RESET:
+        teks_prediksi = "Kontrol: TAHAN UNTUK RESET..."
+        warna_huruf = (70, 70, 255)
+        warna_bar = (70, 70, 255)
+        teks_tahan = "2 telapak terbuka ~1.8 dtk = Reset"
+    elif huruf_tampil == "-" and ada_tangan:
         teks_prediksi = "Pose netral / bukan isyarat"
         warna_huruf = (180, 200, 220)
     else:
@@ -80,19 +97,19 @@ def gambar_antarmuka(frame, huruf_mentah, keyakinan, status_stabil, nama_model, 
         if huruf_tampil in config.HURUF_EKSPERIMENTAL:
             teks_prediksi += " [eksperimental]"
     cv2.putText(frame, teks_prediksi, (15, 35),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.8, warna_huruf, 2)
+                cv2.FONT_HERSHEY_SIMPLEX, 0.78, warna_huruf, 2)
 
     cv2.putText(frame, f"Model: {nama_model}", (lebar - 210, 32),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1)
 
-    # Bar progres stabilisasi (menuju 1 detik)
+    # Bar progres stabilisasi (hijau=huruf, cyan=spasi, oranye=hapus, merah=reset)
     lebar_bar_maks = 260
     progres = float(status_stabil["progres"])
     lebar_isi = int(lebar_bar_maks * progres)
     cv2.rectangle(frame, (15, 52), (15 + lebar_bar_maks, 72), (100, 100, 100), 1)
     if lebar_isi > 0:
-        cv2.rectangle(frame, (15, 52), (15 + lebar_isi, 72), (0, 255, 120), -1)
-    cv2.putText(frame, "Tahan ~1 dtk untuk ketik", (290, 68),
+        cv2.rectangle(frame, (15, 52), (15 + lebar_isi, 72), warna_bar, -1)
+    cv2.putText(frame, teks_tahan, (290, 68),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (220, 220, 220), 1)
 
     # --- Panel Bawah: teks hasil ejaan & petunjuk tombol ---
@@ -127,19 +144,28 @@ def main():
     if model is None:
         return
 
-    kamera = cv2.VideoCapture(config.INDEKS_KAMERA)
+    # Di Windows, DirectShow (CAP_DSHOW) + buffer 1 frame memangkas latensi antrean kamera
+    kamera = None
+    if sys.platform == "win32" and hasattr(cv2, "CAP_DSHOW"):
+        kamera = cv2.VideoCapture(config.INDEKS_KAMERA, cv2.CAP_DSHOW)
+        if not kamera.isOpened():
+            kamera.release()
+            kamera = None
+    if kamera is None:
+        kamera = cv2.VideoCapture(config.INDEKS_KAMERA)
     if not kamera.isOpened():
         print(f"Kamera indeks {config.INDEKS_KAMERA} tidak bisa dibuka.")
         print("Pastikan kamera tidak dipakai aplikasi lain, atau ubah INDEKS_KAMERA di config.py.")
         return
+    kamera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     kamera.set(cv2.CAP_PROP_FRAME_WIDTH, config.LEBAR_KAMERA)
     kamera.set(cv2.CAP_PROP_FRAME_HEIGHT, config.TINGGI_KAMERA)
     kamera.set(cv2.CAP_PROP_FPS, getattr(config, "TARGET_FPS_KAMERA", 30))
 
     detektor = features.buat_detektor(gambar_statis=False)
     sensor_z = arm_z_sensor.SensorLenganZ(gambar_statis=False)
+    pelacak = features.PelacakTanganHalus()
     penstabil = PenstabilPrediksi()
-    landmark_halus = []
 
     print("Demo real-time SignDesk berjalan.")
     print("Kontrol di jendela video: SPASI=spasi, BACKSPACE=hapus, R=reset, Q=keluar.")
@@ -150,15 +176,39 @@ def main():
                 print("Gagal membaca frame dari kamera.")
                 break
 
-            frame_deteksi = features.siapkan_frame_untuk_deteksi(frame)
-            vektor, landmark = features.ekstrak_fitur_dan_landmark(frame_deteksi, detektor)
-            landmark_halus = features.haluskan_landmark(landmark, landmark_halus)
+            # Batasi lebar inferensi <= 640px (penting untuk kamera virtual seperti Camo)
+            tinggi, lebar = frame.shape[:2]
+            if lebar > config.LEBAR_KAMERA:
+                skala = config.LEBAR_KAMERA / float(lebar)
+                frame_inferensi = cv2.resize(
+                    frame,
+                    (config.LEBAR_KAMERA, int(round(tinggi * skala))),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+            else:
+                frame_inferensi = frame
 
-            huruf_mentah, keyakinan = prediksi_satu_frame(model, vektor, profil_kelas=profil_kelas)
-            huruf_mentah, keyakinan, titik_lengan_z = sensor_z.periksa_huruf_z(
-                frame_deteksi, landmark, huruf_mentah, keyakinan
-            )
-            status_stabil = penstabil.perbarui(huruf_mentah, keyakinan)
+            frame_deteksi = features.siapkan_frame_untuk_deteksi(frame_inferensi)
+            landmark_mentah = features.deteksi_landmark(frame_deteksi, detektor)
+            landmark_halus = pelacak.perbarui(landmark_mentah)
+            vektor = features.landmark_ke_fitur(landmark_halus)
+
+            huruf_mentah, keyakinan = None, 0.0
+            titik_lengan_z = None
+            if getattr(config, "KONTROL_GESTUR_AKTIF", True) and landmark_halus:
+                aksi_kontrol = features.deteksi_gestur_kontrol(
+                    landmark_halus, vektor_127=vektor
+                )
+                if aksi_kontrol is not None:
+                    huruf_mentah, keyakinan = aksi_kontrol, 1.0
+            if huruf_mentah is None:
+                huruf_mentah, keyakinan = prediksi_satu_frame(model, vektor, profil_kelas=profil_kelas)
+                huruf_mentah, keyakinan, titik_lengan_z = sensor_z.periksa_huruf_z(
+                    frame_deteksi, landmark_halus, huruf_mentah, keyakinan
+                )
+
+            ada_tangan = (vektor is not None) or (titik_lengan_z is not None)
+            status_stabil = penstabil.perbarui(huruf_mentah, keyakinan, ada_tangan=ada_tangan)
 
             cermin_tampilan = config.CERMINKAN_KAMERA and not config.FITUR_DARI_FRAME_CERMIN
             frame_tampil = cv2.flip(frame_deteksi, 1) if cermin_tampilan else frame_deteksi.copy()
@@ -172,7 +222,7 @@ def main():
                 keyakinan,
                 status_stabil,
                 nama_model,
-                ada_tangan=(vektor is not None) or (titik_lengan_z is not None),
+                ada_tangan=ada_tangan,
             )
             cv2.imshow("SignDesk - Demo Real-Time BISINDO", frame_tampil)
 
@@ -185,6 +235,7 @@ def main():
                 penstabil.hapus_terakhir()
             elif tombol in (ord("r"), ord("R")):    # R = Reset
                 penstabil.reset()
+                pelacak.reset()
     finally:
         kamera.release()
         detektor.close()

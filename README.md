@@ -1,8 +1,8 @@
-# SignDesk (nama sementara) — Penerjemah Alfabet BISINDO untuk Layanan Loket
+# SignDesk — Penerjemah Alfabet BISINDO untuk Layanan Loket
 
-Alat bantu komunikasi berbasis kamera yang membantu petugas loket (pendaftaran, administrasi, layanan publik) berkomunikasi dengan pengguna bahasa isyarat BISINDO. **Fase 1 (dokumen ini): pengenalan alfabet A–Z.**
+Alat bantu komunikasi berbasis kamera yang membantu petugas loket (pendaftaran, administrasi, layanan publik) berkomunikasi dengan pengguna bahasa isyarat BISINDO. **Fase 1 (MVP): pengenalan alfabet A–Z (1 & 2 tangan), Kamus Gestur Kustom, dan kontrol teks *hands-free*.**
 
-> Status: perencanaan. Nama proyek, angka target, dan jadwal di bawah adalah titik awal. Sesuaikan setelah baseline pertama jadi.
+> Status: **Prototipe MVP aktif** — berjalan 100% lokal di CPU laptop standar tanpa GPU dan tanpa menyimpan video pengunjung.
 
 ---
 
@@ -20,11 +20,13 @@ Banyak layanan tatap muka (pendaftaran rumah sakit, administrasi kampus, loket l
 ## 2. Cakupan
 
 ### Termasuk dalam MVP (Fase 1)
-- Pengenalan alfabet BISINDO A–Z dari webcam secara real-time (Isyarat → Teks).
-- Penyusun teks: huruf yang terdeteksi stabil masuk ke kolom teks (untuk mengeja nama dll).
+- Pengenalan alfabet BISINDO A–Z (1 & 2 tangan) dari webcam secara real-time (Isyarat → Teks).
+- Pelacakan tangan halus & anti-blinking (**One Euro Filter** berbasis 5 titik telapak kaku 2D + *deadzone* + redaman ekstra saat 2 tangan berdekatan seperti `M`, `N`, `Y`, serta penyaring tangan duplikat).
+- **Kamus Gestur Kustom**: tambah kata/frasa sendiri via webcam (12 sampel, tanpa melatih ulang model) lengkap dengan gambar sampel otomatis.
+- **Kontrol Teks *Hands-Free* Hibrida**: *Auto-Space* otomatis saat tangan diturunkan + gestur kontrol non-bentrok (`🖐️` Spasi, `👎` Hapus, `🖐️🖐️` Reset), dilengkapi checkbox toggle & tombol manual cadangan (`Spasi`, `Hapus`, `Reset`, `Salin`).
 - Mode Loket: tampilan dua sisi, **Pengunjung** (kamera + teks hasil isyarat) dan **Petugas** (mengetik balasan).
-- Teks → Isyarat versi sederhana: teks petugas ditampilkan sebagai urutan gambar huruf isyarat (fingerspelling).
-- Evaluasi model dengan pemisahan per penutur.
+- Teks → Isyarat versi MVP: teks petugas ditampilkan sebagai kartu gambar **Kamus Kustom** (jika cocok) dan urutan kartu huruf isyarat (*fingerspelling*).
+- Evaluasi model dengan pemisahan per penutur (*group split*).
 
 ### Di luar cakupan (jangan dikerjakan dulu)
 - Kosakata/kata isyarat dan kalimat kontinu (Fase 2, roadmap).
@@ -44,30 +46,33 @@ Banyak layanan tatap muka (pendaftaran rumah sakit, administrasi kampus, loket l
 ### 3.1 Alur Isyarat → Teks
 
 ```text
-Webcam
+Webcam (CAP_DSHOW + buffer 1 frame di Windows)
   │  (frame video)
   ▼
-[1] Deteksi tangan — MediaPipe Hands (maks. 2 tangan, 21 titik per tangan)
-  │  (landmark x, y, z)
+[1] Deteksi & Pelacakan Halus — MediaPipe HandLandmarker Tasks API (maks. 2 tangan, 21 titik)
+                                + anti-duplikat + anti-blinking (2 frame) + One Euro Filter
+                                (kecepatan 5 titik telapak 2D + deadzone + redaman 2-tangan dekat)
+  │  (landmark x, y, z halus)
   ▼
-[2] Ekstraksi fitur — normalisasi posisi & skala, urutkan tangan, padding jika 1 tangan
-  │  (vektor fitur ±127 angka)
+[2] Ekstraksi fitur — normalisasi 3D bersama, urutkan tangan kiri→kanan, padding jika 1 tangan
+  │  (vektor fitur 127 angka)
   ▼
-[3] Klasifikasi — model ML (Random Forest / MLP) + pengaman jumlah tangan,
-                  gerbang jarak geometri (OOD) & jarak kontak 2-tangan (Q/W/dll),
-                  verifikasi kelurusan jari (M vs N), ibu jari (L vs angka 1),
-                  serta sensor 1 lengan khusus huruf Z (on-demand) → huruf + keyakinan
+[3] Klasifikasi berprioritas:
+      1) Kamus Gestur Kustom (jarak RMS 3D, 12 sampel)
+      2) Gestur Kontrol Hands-Free (🖐️ Spasi, 👎 Hapus, 🖐️🖐️ Reset — bebas bentrok A–Z)
+      3) Model ML (MLP) + pengaman jumlah tangan, gerbang OOD & jarak kontak 2-tangan (Q/W/dll),
+         verifikasi M vs N, L vs angka 1, serta sensor 1 lengan khusus huruf Z (on-demand)
   │
   ▼
-[4] Penstabil — voting beberapa frame terakhir (8 frame) + ambang keyakinan + tahan ±1 detik
-  │  (huruf terkonfirmasi)
+[4] Penstabil — voting 8 frame + ambang keyakinan + tahan ±1 detik (per aksi) + Auto-Space (1,8 dtk)
+  │  (huruf / kata / aksi kontrol terkonfirmasi)
   ▼
-[5] Penyusun teks — tambah huruf, Spasi, Hapus, Reset
+[5] Penyusun teks — tambah huruf/kata, Spasi/Hapus/Reset (hands-free & tombol manual), Salin
   │
   ▼
 [6] Antarmuka — tampilan Pengunjung / Petugas (Streamlit, inferensi non-blocking
                 di background thread + Mode Lokal Cepat MJPEG / cadangan WebRTC
-                + tombol Keluar Aplikasi yang menutup proses CMD secara bersih)
+                + HUD warna per aksi + tombol Keluar Aplikasi yang menutup CMD secara bersih)
 ```
 
 ### 3.2 Alur Teks → Isyarat (versi MVP)
@@ -124,6 +129,20 @@ Sumber data B: rekaman sendiri (webcam) ──► collect_data.py ────�
 - Gestur kustom dicocokkan secara *real-time* menggunakan jarak RMS 3D terhadap *centroid* dan sampel terdekat sebelum fallback ke model alfabet A–Z, serta **tampil otomatis sebagai kartu gambar** di Sisi Petugas (Teks → Isyarat) ketika kata/frasa tersebut diketik.
 - Penjelasan teknis dan panduan lengkapnya tersedia di [README_KAMUS_KUSTOM.md](README_KAMUS_KUSTOM.md).
 
+### 3.8 Pelacakan Halus (*One Euro Filter*) & Kontrol Teks *Hands-Free*
+
+- **Pelacakan Tangan Halus (`PelacakTanganHalus` di `src/features.py`):**
+  - Memprioritaskan **MediaPipe HandLandmarker (Tasks API)** dengan penyaring tangan duplikat (`saring_tangan_duplikat()` berbasis skor *handedness*, IoU, dan jarak pergelangan) serta *anti-blinking* (`2` frame konfirmasi muncul & `2` frame tahan saat *motion blur* sesaat).
+  - Menggunakan **One Euro Filter** yang menghitung kecepatan dari **5 titik telapak kaku 2D** (`0, 5, 9, 13, 17`) ditambah *deadzone* (`ONE_EURO_DEADZONE = 0.07`) dan `ONE_EURO_BETA = 20.0`, sehingga tetap **super responsif (~10 ms lag)** saat tangan bergeser, namun kebal terhadap *jitter* oklusi ujung jari dan sumbu `z`.
+  - Saat 2 tangan terdeteksi berdekatan/bersentuhan (seperti huruf `M`, `N`, `Y`, `Q`, `W`), filter otomatis memperhalus `min_cutoff` dari `1.8` → `1.1` (`ONE_EURO_MIN_CUTOFF_DEKAT`) untuk menekan getaran oklusi antar-tangan.
+- **Kontrol Teks *Hands-Free* Hibrida (`config.py`, `src/features.py`, `src/stabilizer.py`):**
+  - **Auto-Space:** secara otomatis menyisipkan tepat 1 spasi ketika tangan diturunkan/keluar frame selama **`1,8` detik** (tidak pernah spasi ganda dan tidak aktif jika teks masih kosong).
+  - **Gestur Kontrol Non-Bentrok A–Z** (diuji terhadap seluruh dataset BISINDO asli & cermin):
+    - `🖐️` **1 telapak terbuka tegak** (tahan `0,85` dtk) → **Spasi** *(bar HUD berwarna cyan)*.
+    - `👎` **1 tangan jempol ke bawah** (tahan `0,90` dtk) → **Hapus 1 huruf** *(bar HUD berwarna oranye)*.
+    - `🖐️🖐️` **2 telapak terbuka berjauhan** (tahan `1,80` dtk) → **Reset semua teks** *(bar HUD berwarna merah)*.
+  - Dapat diaktifkan atau dimatikan kapan saja lewat checkbox **`Aktifkan kontrol teks hands-free`** di Streamlit, dan tombol manual (`Spasi`, `Hapus`, `Reset`, `Salin`) tetap tersedia sebagai cadangan.
+
 ---
 
 ## 4. Teknologi
@@ -159,22 +178,22 @@ signdesk/
 │   ├── alfabet/               # gambar isyarat A–Z untuk Teks → Isyarat
 │   └── kamus/                 # gambar sampel gestur Kamus Kustom (otomatis/unggah)
 ├── src/
-│   ├── features.py            # ekstraksi, normalisasi 3D, skeleton, filter OOD, kontak 2-tangan, M/N & L (dipakai bersama)
+│   ├── features.py            # ekstraksi 127-dim, normalisasi 3D, PelacakTanganHalus (One Euro+anti-blinking+anti-duplikat), filter OOD/M-N/L, & gestur kontrol hands-free
 │   ├── arm_z_sensor.py        # sensor 1 lengan on-demand khusus huruf Z (MediaPipe PoseLandmarker Lite)
 │   ├── collect_data.py        # rekam data sendiri lewat webcam
 │   ├── extract_from_images.py # landmark dari dataset gambar
 │   ├── train.py               # latih model + augmentasi cermin/rotasi/jitter + profil OOD & kontak 2-tangan
 │   ├── evaluate.py            # evaluasi per penutur + confusion matrix
 │   ├── custom_dictionary.py   # kamus gestur kustom + gambar sampel tangan
-│   ├── stabilizer.py          # penstabil prediksi
+│   ├── stabilizer.py          # penstabil prediksi (voting 8 frame, tahan per aksi, Auto-Space & kontrol hands-free)
 │   ├── text_to_sign.py        # teks → urutan gambar isyarat (alfabet & Kamus Kustom)
-│   └── realtime.py            # demo OpenCV sederhana
+│   └── realtime.py            # demo OpenCV (CAP_DSHOW + buffer 1, PelacakTanganHalus, & kontrol hands-free)
 ├── app/
-│   └── app.py                 # aplikasi Streamlit (Mode Loket + MJPEG lokal/WebRTC + tombol Keluar & tutup CMD)
+│   └── app.py                 # aplikasi Streamlit (Mode Loket, MJPEG lokal/WebRTC, kontrol hands-free + toggle, tombol Keluar & tutup CMD)
 └── reports/                   # hasil evaluasi, grafik, catatan uji pengguna
 ```
 
-## 6. Cara Menjalankan (rencana)
+## 6. Cara Menjalankan
 buka "JALANKAN_APLIKASI.BAT"
 
 ATAU 
@@ -226,7 +245,7 @@ Sumber publik yang bisa diperiksa (**cek lisensi dan syarat sitasi masing-masing
 | Akurasi pada penutur yang tidak ada di data latih | Split per `person_id` | ≥ 85% |
 | Akurasi per huruf | Laporan klasifikasi | Tidak ada huruf < 70% |
 | Huruf yang sering tertukar | Confusion matrix | Dicatat dan dianalisis |
-| Kecepatan | Waktu per frame di laptop biasa | < 200 ms |
+| Kecepatan | Waktu per frame di laptop biasa (CPU-only) | < 200 ms *(terukur ~22–33 ms median di CPU, beban tambahan pelacak + hands-free < 0,3 ms/frame, RAM pipeline ~276 MB)* |
 | Uji pengguna | Skenario "mengeja nama di loket" dengan penutur BISINDO | Tingkat keberhasilan dan skor kepuasan |
 
 Laporkan hasil **apa adanya**, termasuk kelemahan. Juri lebih menghargai angka jujur beserta analisisnya daripada angka tinggi yang tidak bisa dipertanggungjawabkan.
@@ -272,12 +291,12 @@ Satu orang boleh memegang dua peran. Yang penting setiap peran punya penanggung 
 
 ## 13. Definition of Done (MVP)
 
-- [ ] Aplikasi berjalan dengan `streamlit run app/app.py` di laptop anggota tim lain (bukan hanya di laptop pembuat).
-- [ ] Bisa mengeja minimal satu nama lengkap lewat webcam dengan koreksi (Spasi/Hapus).
-- [ ] Teks petugas tampil sebagai urutan gambar isyarat.
-- [ ] Evaluasi per penutur sudah dilaporkan beserta confusion matrix.
-- [ ] Minimal satu sesi uji dengan penutur BISINDO asli sudah dicatat.
-- [ ] README ini sudah diperbarui sesuai kenyataan (angka, struktur, batasan).
+- [x] Aplikasi berjalan dengan `streamlit run app/app.py` (atau `JALANKAN_APLIKASI.bat`) secara lokal di CPU tanpa GPU.
+- [x] Bisa mengeja nama lengkap lewat webcam dengan koreksi (Spasi/Hapus/Reset — baik *hands-free* maupun tombol manual).
+- [x] Teks petugas tampil sebagai urutan kartu gambar isyarat (Kamus Kustom & alfabet A–Z).
+- [x] Evaluasi per penutur sudah dilaporkan beserta confusion matrix.
+- [ ] Minimal satu sesi uji dengan penutur BISINDO asli sudah dicatat (rencana validasi komunitas tahap berikutnya).
+- [x] README ini sudah diperbarui sesuai kenyataan (fitur, arsitektur, performa, dan batasan).
 
 ## 14. Risiko dan Mitigasi
 
@@ -287,7 +306,9 @@ Satu orang boleh memegang dua peran. Yang penting setiap peran punya penanggung 
 | Label tangan kiri/kanan tertukar | Urutkan tangan berdasarkan posisi x (lihat 3.5) |
 | Fitur training dan real-time berbeda | Satu fungsi ekstraksi bersama di `features.py` + normalisasi ulang 3D |
 | Pose netral (telapak terbuka, angka `1`, atau 2 tangan berjauhan pada `Q`/`W`) & huruf mirip (`M`/`N`) salah terbaca | Pengaman jumlah tangan, gerbang jarak geometri (OOD), gerbang kontak 2-tangan, verifikasi `M`/`N` & `L`, serta augmentasi rotasi+jitter |
-| Kamera terasa laggy atau *delay* tinggi di browser | Inferensi MediaPipe non-blocking di *background thread* + Mode Kamera Lokal Cepat (MJPEG) dengan fallback WebRTC |
+| Kamera terasa laggy atau *delay* tinggi di browser | Inferensi MediaPipe non-blocking di *background thread* + Mode Kamera Lokal Cepat (MJPEG, `CAP_DSHOW`, buffer 1 frame) dengan fallback WebRTC |
+| *Jitter* oklusi saat 2 tangan berdekatan (`M`, `N`, `Y`) atau tangan berkedip (*blinking*) | `PelacakTanganHalus`: One Euro Filter berbasis 5 titik telapak kaku 2D + *deadzone* + redaman ekstra 2-tangan dekat (`1.1 Hz`), anti-duplikat, & anti-blinking 2 frame |
+| Tidak efisien mengklik tombol mouse saat mengeja dengan tangan | Kontrol teks *hands-free* hibrida (Auto-Space `1,8` dtk + gestur `🖐️` Spasi, `👎` Hapus, `🖐️🖐️` Reset) lengkap dengan checkbox toggle & tombol manual cadangan |
 | Huruf `Z` (butuh bentuk 1 lengan) dan huruf bergerak (`J`) sulit terdeteksi | Sensor 1 lengan *on-demand* khusus `Z` (`arm_z_sensor.py`), tandai eksperimental, dan siapkan model sekuens untuk Fase 2 |
 | Kesulitan mengakses komunitas Tuli | Mulai dari SLB atau organisasi disabilitas kampus sejak minggu 1 |
 | Versi pustaka bentrok antar anggota | Pin versi di `requirements.txt`, pakai virtual environment |

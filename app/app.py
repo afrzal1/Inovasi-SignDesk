@@ -66,6 +66,7 @@ class StatusLoketBersama:
         self.penstabil = PenstabilPrediksi()
         self.kamus = KamusKustom()
         self.gunakan_kamus = True
+        self.gunakan_kontrol_gestur = bool(getattr(config, "KONTROL_GESTUR_AKTIF", True))
         self.huruf_tampil = "-"
         self.keyakinan = 0.0
         self.progres = 0.0
@@ -93,6 +94,7 @@ class StatusLoketBersama:
         self._antre_model = None
         self._antre_profil = None
         self._worker_berjalan = False
+        self._pelacak_tangan = features.PelacakTanganHalus()
         self._landmark_terakhir = []
         self._lengan_z_terakhir = None
         self._info_overlay_terakhir = dict(
@@ -172,18 +174,28 @@ class StatusLoketBersama:
             try:
                 frame_deteksi = features.siapkan_frame_untuk_deteksi(frame_bgr)
                 detektor = self.ambil_detektor()
-                vektor, landmark = features.ekstrak_fitur_dan_landmark(frame_deteksi, detektor)
-                huruf_mentah, keyakinan, sumber = prediksi_gabungan(
-                    model,
-                    self.kamus,
-                    vektor,
-                    gunakan_kamus=self.kamus_aktif(),
-                    profil_kelas=profil_kelas,
-                )
+                landmark_mentah = features.deteksi_landmark(frame_deteksi, detektor)
+                landmark = self._pelacak_tangan.perbarui(landmark_mentah)
+                vektor = features.landmark_ke_fitur(landmark)
+
+                # Prioritas deteksi: 1) Kamus Kustom -> 2) Gestur Kontrol Hands-Free -> 3) Alfabet A-Z + Sensor Z
+                huruf_mentah, keyakinan, sumber = None, 0.0, "Alfabet"
+                if vektor is not None and self.kamus_aktif() and self.kamus.jumlah_gestur() > 0:
+                    arti_kustom, skor_kustom = self.kamus.prediksi(vektor)
+                    if arti_kustom is not None:
+                        huruf_mentah, keyakinan, sumber = arti_kustom, skor_kustom, "Kamus"
+
+                if sumber != "Kamus" and not self.rekam_aktif and self.kontrol_gestur_aktif():
+                    aksi_kontrol = features.deteksi_gestur_kontrol(landmark, vektor_127=vektor)
+                    if aksi_kontrol is not None:
+                        huruf_mentah, keyakinan, sumber = aksi_kontrol, 1.0, "Kontrol"
+
+                if sumber == "Alfabet":
+                    huruf_mentah, keyakinan = prediksi_huruf(model, vektor, profil_kelas=profil_kelas)
 
                 # Sensor lengan (PoseLandmarker Lite) HANYA aktif untuk kandidat huruf Z
                 titik_lengan_z = None
-                if sumber != "Kamus" and not self.rekam_aktif:
+                if sumber == "Alfabet" and not self.rekam_aktif:
                     sensor_z = self.ambil_sensor_lengan_z()
                     huruf_mentah, keyakinan, titik_lengan_z = sensor_z.periksa_huruf_z(
                         frame_deteksi, landmark, huruf_mentah, keyakinan
@@ -199,9 +211,7 @@ class StatusLoketBersama:
                     landmark=landmark,
                 )
                 with self.kunci:
-                    self._landmark_terakhir = features.haluskan_landmark(
-                        landmark, self._landmark_terakhir
-                    )
+                    self._landmark_terakhir = landmark
                     self._lengan_z_terakhir = titik_lengan_z
                     self._info_overlay_terakhir = info
                     self._error_inferensi = ""
@@ -246,6 +256,15 @@ class StatusLoketBersama:
     def kamus_aktif(self):
         with self.kunci:
             return self.gunakan_kamus
+
+    def atur_kontrol_handsfree(self, aktif):
+        with self.kunci:
+            self.gunakan_kontrol_gestur = bool(aktif)
+            self.penstabil.auto_spasi_aktif = bool(aktif) and bool(getattr(config, "AUTO_SPASI_AKTIF", True))
+
+    def kontrol_gestur_aktif(self):
+        with self.kunci:
+            return self.gunakan_kontrol_gestur
 
     def kamera_aktif(self):
         with self.kunci:
@@ -381,12 +400,15 @@ class StatusLoketBersama:
                     status_rekam=status_rekam,
                 )
 
-            # Mode deteksi normal
-            status = self.penstabil.perbarui(huruf_mentah, keyakinan)
-            self.huruf_tampil = status["huruf_stabil"] or (huruf_mentah if huruf_mentah else "-")
-            self.keyakinan = float(keyakinan)
+            # Mode deteksi normal (sertakan ada_tangan agar Auto-Space bekerja saat tangan benar-benar turun)
+            status = self.penstabil.perbarui(huruf_mentah, keyakinan, ada_tangan=self.ada_tangan)
+            if huruf_mentah in features.SEMUA_KONTROL:
+                self.huruf_tampil = status["huruf_stabil"] or "-"
+            else:
+                self.huruf_tampil = status["huruf_stabil"] or (huruf_mentah if huruf_mentah else "-")
+            self.keyakinan = float(keyakinan) if self.huruf_tampil != "-" else 0.0
             self.progres = float(status["progres"])
-            self.sumber_prediksi = sumber
+            self.sumber_prediksi = "Kontrol" if self.huruf_tampil in features.SEMUA_KONTROL else sumber
             return dict(
                 huruf_tampil=self.huruf_tampil,
                 keyakinan=self.keyakinan,
@@ -441,9 +463,19 @@ class StatusLoketBersama:
         with self.kunci:
             self.penstabil.hapus_terakhir()
 
+    def reset_pelacak(self):
+        """Bersihkan jejak pelacak tangan saat kamera dihentikan atau berganti mode."""
+        with self.kunci:
+            self._pelacak_tangan.reset()
+            self._landmark_terakhir = []
+            self._lengan_z_terakhir = None
+
     def reset(self):
         with self.kunci:
             self.penstabil.reset()
+            self._pelacak_tangan.reset()
+            self._landmark_terakhir = []
+            self._lengan_z_terakhir = None
             self.huruf_tampil = "-"
             self.keyakinan = 0.0
             self.progres = 0.0
@@ -813,7 +845,23 @@ def gambar_overlay_video(img, landmark, info):
         huruf = info["huruf_tampil"]
         persen = int(round(info["keyakinan"] * 100))
         warna = (0, 255, 100) if info["keyakinan"] >= config.AMBANG_KEYAKINAN else (0, 200, 255)
-        if info.get("sumber") == "Kamus" and huruf != "-":
+        warna_bar = (0, 255, 120)
+        if huruf == features.KONTROL_SPASI:
+            label_atas = "Kontrol: SPASI (tahan)"
+            warna = (255, 220, 0)
+            warna_bar = (255, 220, 0)
+            skala_font = 0.72
+        elif huruf == features.KONTROL_HAPUS:
+            label_atas = "Kontrol: HAPUS 1 HURUF"
+            warna = (0, 175, 255)
+            warna_bar = (0, 175, 255)
+            skala_font = 0.72
+        elif huruf == features.KONTROL_RESET:
+            label_atas = "Kontrol: TAHAN UNTUK RESET..."
+            warna = (70, 70, 255)
+            warna_bar = (70, 70, 255)
+            skala_font = 0.68
+        elif info.get("sumber") == "Kamus" and huruf != "-":
             huruf_singkat = huruf[:18] + (".." if len(huruf) > 18 else "")
             label_atas = f"Kamus: {huruf_singkat} ({persen}%)"
             skala_font = 0.68
@@ -830,12 +878,12 @@ def gambar_overlay_video(img, landmark, info):
             skala_font = 0.78
         cv2.putText(img, label_atas, (14, 32), cv2.FONT_HERSHEY_SIMPLEX, skala_font, warna, 2)
 
-        # Bar progres stabilisasi 1 detik
+        # Bar progres stabilisasi (hijau=huruf, cyan=spasi, oranye=hapus, merah=reset)
         lebar_maks = 220
         isi = int(lebar_maks * info["progres"])
         cv2.rectangle(img, (14, 46), (14 + lebar_maks, 66), (120, 120, 120), 1)
         if isi > 0:
-            cv2.rectangle(img, (14, 46), (14 + isi, 66), (0, 255, 120), -1)
+            cv2.rectangle(img, (14, 46), (14 + isi, 66), warna_bar, -1)
 
     potongan = info["teks"][-28:] if len(info["teks"]) > 28 else info["teks"]
     cv2.putText(
@@ -878,9 +926,18 @@ def tampilkan_panel_teks_pengunjung(status_bersama):
 
     kol_m1, kol_m2, kol_m3 = st.columns(3)
     label_huruf = info["huruf_tampil"]
-    if label_huruf in config.HURUF_EKSPERIMENTAL:
-        label_huruf += " *"
-    judul_metrik = "Gestur (Kamus)" if info.get("sumber") == "Kamus" and label_huruf != "-" else "Huruf Terbaca"
+    peta_kontrol_ui = {
+        features.KONTROL_SPASI: "SPASI",
+        features.KONTROL_HAPUS: "HAPUS",
+        features.KONTROL_RESET: "RESET",
+    }
+    if label_huruf in peta_kontrol_ui:
+        judul_metrik = "Kontrol Gestur"
+        label_huruf = peta_kontrol_ui[label_huruf]
+    else:
+        if label_huruf in config.HURUF_EKSPERIMENTAL:
+            label_huruf += " *"
+        judul_metrik = "Gestur (Kamus)" if info.get("sumber") == "Kamus" and label_huruf != "-" else "Huruf Terbaca"
     kol_m1.metric(judul_metrik, label_huruf)
     kol_m2.metric("Keyakinan", f"{int(round(info['keyakinan'] * 100))}%")
     kol_m3.metric("Status Tangan", "Terdeteksi" if info["ada_tangan"] else "Tidak ada")
@@ -890,6 +947,11 @@ def tampilkan_panel_teks_pengunjung(status_bersama):
     st.markdown("**Teks Hasil Isyarat Pengunjung:**")
     teks_sekarang = info["teks"]
     st.info(teks_sekarang if teks_sekarang else "(Belum ada huruf yang masuk — tahan isyarat ~1 detik di depan kamera)")
+
+    st.caption(
+        "🙌 **Kontrol Hands-Free:** `🖐️` Telapak terbuka = **Spasi** *(atau turunkan tangan ±1,8 dtk)*  •  "
+        "`👎` Jempol bawah = **Hapus**  •  `🖐️🖐️` 2 telapak = **Reset** *(tahan ±1,8 dtk)*"
+    )
 
     def _rerun_panel():
         if hasattr(st, "fragment"):
@@ -938,6 +1000,12 @@ def tampilkan_kamus_kustom(status_bersama):
         value=status_bersama.kamus_aktif(),
     )
     status_bersama.atur_gunakan_kamus(gunakan_kamus)
+
+    gunakan_kontrol = st.checkbox(
+        "Aktifkan kontrol teks hands-free (Auto-Spasi, 🖐️ Spasi, 👎 Hapus, 🖐️🖐️ Reset)",
+        value=status_bersama.kontrol_gestur_aktif(),
+    )
+    status_bersama.atur_kontrol_handsfree(gunakan_kontrol)
 
     if st.session_state.get("form_tambah_kamus_buka", False):
         with st.container(border=True):
@@ -1191,6 +1259,7 @@ def main():
                     if sedang_aktif:
                         if st.button("⏹️ Hentikan Kamera", type="secondary", use_container_width=True):
                             server_kamera.hentikan()
+                            status_bersama.reset_pelacak()
                             st.rerun()
                     else:
                         if st.button("▶️ Mulai Kamera (Delay Rendah)", type="primary", use_container_width=True):
